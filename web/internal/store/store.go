@@ -5,9 +5,11 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	mpg "github.com/jaksonkallio/monotonic/pkg/store/postgres"
 
 	"github.com/jaksonkallio/realmkeeper/web/internal/ingest"
 )
@@ -33,6 +35,10 @@ func Open(ctx context.Context, databaseURL string) (*Store, error) {
 func (s *Store) Close() { s.pool.Close() }
 
 func (s *Store) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
+
+// ProjectorBackend keeps Monotonic projectors' cursors (projector_state) in this database, and
+// runs each projector batch in a transaction on it.
+func (s *Store) ProjectorBackend() *mpg.ProjectorBackend { return mpg.NewProjectorBackend(s.pool) }
 
 // Ingest writes one batch atomically. Events whose id was already ingested are ignored, which
 // makes a retried batch (the mod delivers at least once) a no-op instead of a double count.
@@ -113,6 +119,12 @@ func claimEvents(ctx context.Context, tx pgx.Tx, b *ingest.Batch) ([]ingest.Even
 func writePlan(ctx context.Context, tx pgx.Tx, worldID string, p *ingest.Plan) error {
 	batch := &pgx.Batch{}
 
+	// Any batch with a player can append to the chronicle logs (an arrival, a death, a faction
+	// joined, a milestone), so it takes their order lock first.
+	if len(p.Players) > 0 {
+		batch.Queue(logOrderLock)
+	}
+
 	if p.World != nil {
 		batch.Queue(`UPDATE worlds SET world_name = $2, seed = $3, game_version = $4,
 			spawn_x = coalesce($5, spawn_x), spawn_z = coalesce($6, spawn_z) WHERE world_id = $1`,
@@ -134,6 +146,13 @@ func writePlan(ctx context.Context, tx pgx.Tx, worldID string, p *ingest.Plan) e
 				first_seen_at = LEAST(players.first_seen_at, excluded.first_seen_at),
 				last_seen_at  = GREATEST(players.last_seen_at, excluded.last_seen_at)`,
 			uid, pl.Name, pl.FirstSeen, pl.LastSeen)
+		// The first batch to see a player in a world records their arrival, once.
+		arrived := pl.FirstSeen
+		if pl.FirstJoinedAt != nil {
+			arrived = *pl.FirstJoinedAt
+		}
+		batch.Queue(`INSERT INTO player_arrivals (world_id, player_uid, arrived_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
+			worldID, uid, arrived)
 		batch.Queue(`
 			INSERT INTO world_players (world_id, player_uid, first_joined_at, first_seen_at, last_seen_at) VALUES ($1, $2, $3, $4, $5)
 			ON CONFLICT (world_id, player_uid) DO UPDATE SET
@@ -206,6 +225,10 @@ func writePlan(ctx context.Context, tx pgx.Tx, worldID string, p *ingest.Plan) e
 			nullIfEmpty(s.GameMode), s.Health, s.MaxHealth, s.Saturation)
 	}
 
+	if len(p.Players) > 0 {
+		queueMilestones(batch, worldID, p)
+	}
+
 	if batch.Len() == 0 {
 		return nil
 	}
@@ -213,6 +236,35 @@ func writePlan(ctx context.Context, tx pgx.Tx, worldID string, p *ingest.Plan) e
 		return fmt.Errorf("writing stats: %w", err)
 	}
 	return nil
+}
+
+// queueMilestones records every Milestones threshold that the batch's players have reached and
+// that isn't recorded yet, dated to the player's latest event in the batch. It is queued last, so
+// the totals include this batch.
+func queueMilestones(batch *pgx.Batch, worldID string, p *ingest.Plan) {
+	uids := p.SortedPlayerUIDs()
+	at := make([]time.Time, len(uids))
+	for i, uid := range uids {
+		at[i] = p.Players[uid].LastSeen
+	}
+	batch.Queue(`
+		INSERT INTO player_milestones (world_id, player_uid, kind, threshold, reached_at)
+		SELECT $1, t.player_uid, t.kind, th, t.at
+		FROM (
+			-- Play time is counted in stored snapshot minutes, like everywhere else on the site.
+			SELECT b.player_uid, b.at, 'hours' AS kind, $4::bigint[] AS thresholds,
+				(SELECT count(*) FROM player_snapshots s WHERE s.world_id = $1 AND s.player_uid = b.player_uid) / 60 AS total
+			FROM unnest($2::text[], $3::timestamptz[]) AS b(player_uid, at)
+			UNION ALL
+			SELECT b.player_uid, b.at, 'placed', $5::bigint[],
+				(SELECT coalesce(sum(count), 0) FROM player_action_counts c
+				 WHERE c.world_id = $1 AND c.player_uid = b.player_uid AND c.action = 'block_placed')
+			FROM unnest($2::text[], $3::timestamptz[]) AS b(player_uid, at)
+		) t CROSS JOIN LATERAL unnest(t.thresholds) AS th
+		WHERE t.total >= th
+		ORDER BY t.at, t.player_uid, t.kind, th
+		ON CONFLICT DO NOTHING`,
+		worldID, uids, at, Milestones.Hours, Milestones.BlocksPlaced)
 }
 
 // groupStateIsNewer is true when the state observed at $3 is newer than what world_players
@@ -259,13 +311,13 @@ func queueGroupState(batch *pgx.Batch, worldID, playerUID string, s ingest.Group
 		SELECT $1, g.uid, $2, g.level FROM unnest($4::int[], $5::text[]) AS g(uid, level)
 		WHERE `+groupStateIsNewer,
 		worldID, playerUID, s.ObservedAt, uids, levels)
-	// History keeps every faction the player has been seen in, whatever the order snapshots
-	// arrive in: even a late, older snapshot is evidence of a membership.
+	// History is a log of every faction the player has been seen in, whatever the order snapshots
+	// arrive in: even a late, older snapshot is evidence of a membership. The first sighting is
+	// the one recorded; a later batch never revises it.
 	batch.Queue(`
 		INSERT INTO player_group_history (world_id, group_uid, player_uid, first_seen_at)
 		SELECT $1, g.uid, $2, $3 FROM unnest($4::int[]) AS g(uid)
-		ON CONFLICT (world_id, player_uid, group_uid) DO UPDATE
-		SET first_seen_at = LEAST(player_group_history.first_seen_at, excluded.first_seen_at)`,
+		ON CONFLICT (world_id, player_uid, group_uid) DO NOTHING`,
 		worldID, playerUID, s.ObservedAt, uids)
 	batch.Queue(`UPDATE world_players SET groups_observed_at = $3 WHERE world_id = $1 AND player_uid = $2
 		AND (groups_observed_at IS NULL OR groups_observed_at < $3)`,

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -21,15 +22,15 @@ import (
 
 func TestDeathEntry(t *testing.T) {
 	at := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
-	death := func(killerUID, killerCode, source, typ string) store.ChronicleDeath {
-		return store.ChronicleDeath{
-			ChronicleFact:   store.ChronicleFact{Key: "death:e1", At: at, PlayerUID: "alice"},
+	death := func(killerUID, killerCode, source, typ string) store.LoggedDeath {
+		return store.LoggedDeath{
+			EventID: "e1", At: at, PlayerUID: "alice",
 			KillerPlayerUID: killerUID, KillerEntityCode: killerCode, DamageSource: source, DamageType: typ,
 		}
 	}
 	tests := []struct {
 		name                         string
-		in                           store.ChronicleDeath
+		in                           store.LoggedDeath
 		kind, detail, subject, other string
 	}{
 		{"pvp", death("bob", "game:player", "Player", "PiercingAttack"), KindSlain, "", "", "bob"},
@@ -58,6 +59,13 @@ func TestDeathEntry(t *testing.T) {
 // Runs against a real Postgres when REALMKEEPER_TEST_DATABASE_URL is set, like the store tests.
 func openTestStore(t *testing.T) *store.Store {
 	t.Helper()
+	st, _ := openTestDB(t)
+	return st
+}
+
+// openTestDB is openTestStore that also returns the connection string for the test's schema.
+func openTestDB(t *testing.T) (*store.Store, string) {
+	t.Helper()
 	base := os.Getenv("REALMKEEPER_TEST_DATABASE_URL")
 	if base == "" {
 		// In CI (GitHub sets CI) a missing database is a broken setup, not a reason to skip.
@@ -83,7 +91,8 @@ func openTestStore(t *testing.T) *store.Store {
 	if strings.Contains(base, "?") {
 		sep = "&"
 	}
-	st, err := store.Open(ctx, base+sep+"search_path="+schema)
+	dsn := base + sep + "search_path=" + schema
+	st, err := store.Open(ctx, dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +100,7 @@ func openTestStore(t *testing.T) *store.Store {
 	if err := st.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
-	return st
+	return st, dsn
 }
 
 const world = "chronicle-world"
@@ -159,9 +168,48 @@ func chronicleOf(t *testing.T, st *store.Store) []entry {
 	return out
 }
 
+// newTestFeed makes a feed whose clock reads now, with every projector's version checked as Run
+// would on startup.
+func newTestFeed(t *testing.T, st *store.Store, mirror Mirror, now time.Time) *Feed {
+	t.Helper()
+	f, err := NewFeed(st, nil, mirror, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.now = func() time.Time { return now }
+	if err := f.rebuildChanged(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+// project does what Run does over time: judges every settled checkpoint, then projects every log.
+func (f *Feed) project(t *testing.T) {
+	t.Helper()
+	ctx := context.Background()
+	if err := f.judge.judgeWorld(ctx, world); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range f.projectors {
+		if err := f.catchUp(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// rebuild truncates every projector and projects its log again.
+func (f *Feed) rebuild(t *testing.T) {
+	t.Helper()
+	for _, p := range f.projectors {
+		if err := p.requestTruncate(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.project(t)
+}
+
 func TestProjectionTellsTheStoryAndRebuildsIdentically(t *testing.T) {
 	st := openTestStore(t)
-	ctx := context.Background()
 	base := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
 	at := func(m int) time.Time { return base.Add(time.Duration(m) * time.Minute) }
 	const wayseekers = `[{"uid":7,"name":"Wayseekers","level":"owner","primary_color":"","secondary_color":"","crest":"","motto":""}]`
@@ -186,11 +234,8 @@ func TestProjectionTellsTheStoryAndRebuildsIdentically(t *testing.T) {
 	ev.place(at(42), "alice", 20)
 	ev.post(t, st)
 
-	p := NewProjector(st, nil, nil, slog.New(slog.DiscardHandler))
-	p.now = func() time.Time { return at(120) }
-	if _, _, err := p.project(ctx, world); err != nil {
-		t.Fatal(err)
-	}
+	f := newTestFeed(t, st, nil, at(120))
+	f.project(t)
 	got := chronicleOf(t, st)
 
 	cp := func(m int) string { return fmt.Sprint(at(m).Unix()) }
@@ -232,29 +277,33 @@ func TestProjectionTellsTheStoryAndRebuildsIdentically(t *testing.T) {
 		t.Errorf("deaths: got %+v, want %+v", deaths, wantDeaths)
 	}
 
-	// Projecting again finds nothing new.
-	if n, _, err := p.project(ctx, world); err != nil || len(n) != 0 {
-		t.Errorf("second projection added %v (err %v), want none", n, err)
+	// The log still holds the exchange the Chronicle left untold: holders come from the log.
+	holders, _, err := st.TitleHolders(context.Background(), world)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if holders["builder"] != "alice" {
+		t.Errorf("builder holder: got %q, want alice", holders["builder"])
 	}
 
-	// The Chronicle is a projection: wiped and replayed from history by a fresh projector (as
-	// after a restart), it comes out the same.
-	if err := st.ResetChronicle(ctx, world, Version); err != nil {
-		t.Fatal(err)
+	// Projecting again finds nothing new.
+	before := len(got)
+	f.project(t)
+	if n := len(chronicleOf(t, st)); n != before {
+		t.Errorf("second projection: %d entries, want %d", n, before)
 	}
-	fresh := NewProjector(st, nil, nil, slog.New(slog.DiscardHandler))
-	fresh.now = p.now
-	if _, _, err := fresh.project(ctx, world); err != nil {
-		t.Fatal(err)
-	}
+
+	// Every projector truncated and replayed from its log, by a fresh feed (as after a restart),
+	// comes out the same.
+	newTestFeed(t, st, nil, at(120)).rebuild(t)
 	if rebuilt := chronicleOf(t, st); !reflect.DeepEqual(rebuilt, got) {
 		t.Errorf("rebuilt Chronicle differs:\n got %v\nwant %v", rebuilt, got)
 	}
 }
 
-func TestProjectionCatchesUpIncrementallyAfterRestart(t *testing.T) {
+// The judge keeps no state in memory: after a restart, who held a title comes from the log.
+func TestJudgeResumesFromTheLogAfterRestart(t *testing.T) {
 	st := openTestStore(t)
-	ctx := context.Background()
 	base := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
 	at := func(m int) time.Time { return base.Add(time.Duration(m) * time.Minute) }
 
@@ -263,25 +312,14 @@ func TestProjectionCatchesUpIncrementallyAfterRestart(t *testing.T) {
 	ev.snapshot(at(2), "alice", `[]`)
 	ev.place(at(3), "alice", 5)
 	ev.post(t, st)
-
-	p := NewProjector(st, nil, nil, slog.New(slog.DiscardHandler))
-	p.now = func() time.Time { return at(15) } // the 10:10 checkpoint has settled
-	if _, _, err := p.project(ctx, world); err != nil {
-		t.Fatal(err)
-	}
+	newTestFeed(t, st, nil, at(15)).project(t) // the 10:10 checkpoint has settled
 
 	ev.add("player_first_join", at(21), "bob", `{}`)
 	ev.snapshot(at(22), "bob", `[]`)
 	ev.place(at(23), "bob", 10)
 	ev.post(t, st)
+	newTestFeed(t, st, nil, at(60)).project(t)
 
-	// A new projector has no memory of who held what; it must recover it from the last checkpoint
-	// to see that Bob took Builder from Alice (rather than became the first Builder).
-	restarted := NewProjector(st, nil, nil, slog.New(slog.DiscardHandler))
-	restarted.now = func() time.Time { return at(60) }
-	if _, _, err := restarted.project(ctx, world); err != nil {
-		t.Fatal(err)
-	}
 	var found bool
 	for _, e := range chronicleOf(t, st) {
 		if e.Kind == KindAccoladeClaimed && e.Subject == "builder" && e.Player == "Bob" {
@@ -296,43 +334,119 @@ func TestProjectionCatchesUpIncrementallyAfterRestart(t *testing.T) {
 	}
 }
 
-type recordingMirror struct{ keys []string }
-
-func (m *recordingMirror) ChronicleAdded(_ string, keys []string) { m.keys = append(m.keys, keys...) }
-
-// The mirror (webhooks) hears about new entries, but never about history: not a world's first
-// projection, and not a rebuild.
-func TestMirrorGetsOnlyNews(t *testing.T) {
+// Facts are chronicled in the order they were logged, not the order they happened, so one that
+// arrives late is still told. And a fact, once logged, is never revised.
+func TestLateFactsAreToldAndNeverRevised(t *testing.T) {
 	st := openTestStore(t)
-	ctx := context.Background()
 	base := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
 	at := func(m int) time.Time { return base.Add(time.Duration(m) * time.Minute) }
 
 	var ev testEvents
-	ev.add("player_first_join", at(1), "alice", `{}`)
+	ev.add("player_death", at(30), "alice", `{"damage_source":"Fall","damage_type":"Gravity","pvp":false}`)
+	ev.post(t, st)
+	f := newTestFeed(t, st, nil, at(31))
+	f.project(t)
+
+	// A retried batch from earlier: an older death, and an older sighting of Alice.
+	ev.add("player_death", at(10), "alice", `{"damage_source":"Drown","damage_type":"Suffocation","pvp":false}`)
+	ev.snapshot(at(5), "alice", `[]`)
+	ev.post(t, st)
+	f.project(t)
+
+	records, err := st.ListChronicle(context.Background(), world, nil, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var deaths []string
+	for _, r := range records {
+		switch r.Kind {
+		case KindDied:
+			deaths = append(deaths, r.Detail)
+		case KindArrived:
+			if !r.At.Equal(at(30)) {
+				t.Errorf("Alice's arrival moved to %v; the first one logged (%v) should stand", r.At, at(30))
+			}
+		}
+	}
+	if want := []string{DeathFall, DeathDrown}; !reflect.DeepEqual(deaths, want) { // newest first
+		t.Errorf("deaths: got %v, want %v", deaths, want)
+	}
+}
+
+type recordingMirror struct{ keys []string }
+
+func (m *recordingMirror) ChronicleAdded(_ string, keys []string) { m.keys = append(m.keys, keys...) }
+
+// The mirror (webhooks) hears of each entry once, after it's committed. (What's news is the
+// mirror's call: webhook.Sender drops anything older than its Freshness.)
+func TestMirrorHearsEachCommittedEntryOnce(t *testing.T) {
+	st := openTestStore(t)
+	base := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+
+	var ev testEvents
+	ev.add("player_death", base, "alice", `{"damage_source":"Fall","damage_type":"Gravity","pvp":false}`)
 	ev.post(t, st)
 
 	mirror := &recordingMirror{}
-	p := NewProjector(st, nil, mirror, slog.New(slog.DiscardHandler))
-	p.now = func() time.Time { return at(5) }
-	p.projectWorld(ctx, world)
-	if len(mirror.keys) != 0 {
-		t.Errorf("the first projection is history, but the mirror got %v", mirror.keys)
+	f := newTestFeed(t, st, mirror, base)
+	f.project(t)
+	f.project(t)
+	var want []string
+	for _, e := range chronicleOf(t, st) {
+		want = append(want, e.Key)
 	}
+	sort.Strings(want)
+	sort.Strings(mirror.keys)
+	if !reflect.DeepEqual(mirror.keys, want) {
+		t.Errorf("mirror got %v, want each entry once: %v", mirror.keys, want)
+	}
+}
 
-	ev.add("player_death", at(6), "alice", `{"damage_source":"Fall","damage_type":"Gravity","pvp":false}`)
+// Bumping one projector's version rebuilds its entries, and only its entries.
+func TestVersionChangeRebuildsOnlyThatProjector(t *testing.T) {
+	st, dsn := openTestDB(t)
+	ctx := context.Background()
+	base := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+
+	var ev testEvents
+	ev.add("player_death", base, "alice", `{"damage_source":"Fall","damage_type":"Gravity","pvp":false}`)
 	ev.post(t, st)
-	p.projectWorld(ctx, world)
-	if len(mirror.keys) != 1 || !strings.HasPrefix(mirror.keys[0], "death:") {
-		t.Errorf("the mirror should get the new death alone, got %v", mirror.keys)
-	}
+	newTestFeed(t, st, nil, base).project(t)
+	want := chronicleOf(t, st)
 
-	mirror.keys = nil
-	if err := st.ResetChronicle(ctx, world, Version-1); err != nil { // as if built by an older version
+	// Entries no current logic would derive: a stale death, and a stale arrival.
+	stale := []store.ChronicleEntry{
+		{Key: "death:stale", Kind: KindDied, At: base, PlayerUID: "alice"},
+		{Key: "arrived:stale", Kind: KindArrived, At: base, PlayerUID: "alice"},
+	}
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
 		t.Fatal(err)
 	}
-	p.projectWorld(ctx, world)
-	if len(mirror.keys) != 0 {
-		t.Errorf("a rebuild is history, but the mirror got %v", mirror.keys)
+	defer conn.Close(ctx)
+	err = pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+		_, err := store.NewChronicleTx(tx).Add(ctx, world, stale)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetChronicleProjectorVersion(ctx, "chronicle-deaths", 0); err != nil {
+		t.Fatal(err)
+	}
+	newTestFeed(t, st, nil, base).project(t)
+
+	got := map[string]bool{}
+	for _, e := range chronicleOf(t, st) {
+		got[e.Key] = true
+	}
+	if got["death:stale"] {
+		t.Error("the deaths projector's version changed, but its stale entry survived")
+	}
+	if !got["arrived:stale"] {
+		t.Error("only the deaths projector was rebuilt, but the arrivals projector's entry is gone")
+	}
+	if len(got) != len(want)+1 {
+		t.Errorf("got %v, want %v plus arrived:stale", got, want)
 	}
 }
