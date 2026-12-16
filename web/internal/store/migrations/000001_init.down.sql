@@ -1,11 +1,4 @@
-DROP TABLE IF EXISTS player_snapshots;
-DROP TABLE IF EXISTS server_lifecycle_events;
-DROP TABLE IF EXISTS player_respawns;
-DROP TABLE IF EXISTS player_deaths;
-DROP TABLE IF EXISTS player_leaves;
-DROP TABLE IF EXISTS player_joins;
-DROP TABLE IF EXISTS player_action_counts;
-DROP TABLE IF EXISTS ingested_events;
-DROP TABLE IF EXISTS world_players;
-DROP TABLE IF EXISTS players;
-DROP TABLE IF EXISTS worlds;
+DROP TABLE IF EXISTS chronicle_block_totals, chronicle_entries, player_group_history, player_deaths,
+    player_leaves, player_joins, player_action_counts, projector_versions, playtime_milestones,
+    title_judging, realm_sessions, realm_schedules, player_group_members, player_groups,
+    player_snapshots, ingested_events, world_players, players, worlds;

@@ -1,5 +1,6 @@
-// Command web is the Realmkeeper backend. It ingests the event batches
-// POSTed by the Vintage Story mod, stores them as stats in Postgres, and serves the stats site.
+// Command web is the Realmkeeper backend. It ingests the event batches POSTed by the Vintage
+// Story mod into a Postgres event log, projects the log into stats and the Chronicle, and serves
+// the stats site.
 package main
 
 import (
@@ -20,6 +21,7 @@ import (
 	"github.com/jaksonkallio/realmkeeper/web/internal/chronicle"
 	"github.com/jaksonkallio/realmkeeper/web/internal/ingest"
 	"github.com/jaksonkallio/realmkeeper/web/internal/live"
+	"github.com/jaksonkallio/realmkeeper/web/internal/projection"
 	"github.com/jaksonkallio/realmkeeper/web/internal/site"
 	"github.com/jaksonkallio/realmkeeper/web/internal/store"
 	"github.com/jaksonkallio/realmkeeper/web/internal/webhook"
@@ -123,8 +125,8 @@ func run() error {
 	hub := live.NewHub()
 	// Five minutes of positions per player, in memory, for the trails on the realm map.
 	trails := live.NewTrails(5 * time.Minute)
-	// The Chronicle is projected from the logs ingest appends to, on its own goroutines.
-	// New entries are mirrored to any configured webhooks (a nil Mirror when there are none).
+	// Every read model is projected from the world event log on its own goroutines. New
+	// Chronicle entries are mirrored to any configured webhooks (a nil Mirror when there are none).
 	var mirror chronicle.Mirror
 	if len(cfg.Webhooks.Webhooks) > 0 {
 		sender := webhook.NewSender(st, cfg.Webhooks, cfg.PublicURL, log)
@@ -132,12 +134,14 @@ func run() error {
 		mirror = sender
 		log.Info("mirroring the chronicle to webhooks", "webhooks", len(cfg.Webhooks.Webhooks))
 	}
-	feed, err := chronicle.NewFeed(st, hub, mirror, log)
+	defs := append([]projection.Def{store.StatsProjector(hub.PlayersChanged)}, chronicle.Projectors(hub, mirror)...)
+	projectors, err := projection.NewRunner(st.Events(), st.ProjectorBackend(), st, log, defs...)
 	if err != nil {
 		return err
 	}
-	go feed.Run(ctx)
-	h := ingest.NewHandler(st, hub, trails, log)
+	go projectors.Run(ctx)
+	go chronicle.NewJudges(st, projectors.Nudge, log).Run(ctx)
+	h := ingest.NewHandler(st, hub, trails, projectors, log)
 	api.POST("/events", h.PostEvents, middleware.BodyLimit(maxBatchBytes))
 
 	// Times display in the server's local zone (override with TZ, e.g. TZ=America/Chicago).

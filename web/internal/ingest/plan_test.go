@@ -2,8 +2,11 @@ package ingest
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 	"time"
+
+	"github.com/jaksonkallio/realmkeeper/web/internal/events"
 )
 
 var (
@@ -17,36 +20,51 @@ func ev(id, typ string, at time.Time, player *Player, data any) Event {
 	return Event{ID: id, Type: typ, OccurredAt: at, Player: player, Data: raw}
 }
 
-func TestBuildCountersBucketByMinuteAndSubject(t *testing.T) {
+// types lists the plan's event types in order.
+func types(p *Plan) []string {
+	var out []string
+	for _, e := range p.Events {
+		out = append(out, e.Type)
+	}
+	return out
+}
+
+func TestBuildCountsBlocksPerPlayerMinuteAndCode(t *testing.T) {
 	p := Build([]Event{
-		ev("1", TypeBlockBroken, t0, alice, BlockBrokenData{BlockCode: "game:rock-granite"}),
-		ev("2", TypeBlockBroken, t0.Add(10*time.Second), alice, BlockBrokenData{BlockCode: "game:rock-granite"}),
+		ev("1", TypeBlockBroken, t0.Add(10*time.Second), alice, BlockBrokenData{BlockCode: "game:rock-granite"}),
+		ev("2", TypeBlockBroken, t0, alice, BlockBrokenData{BlockCode: "game:rock-granite"}),
 		ev("3", TypeBlockBroken, t0.Add(20*time.Second), alice, BlockBrokenData{BlockCode: "game:soil-low-normal"}),
 		ev("4", TypeBlockBroken, t0.Add(time.Minute), alice, BlockBrokenData{BlockCode: "game:rock-granite"}),
-		ev("5", TypeBlockBroken, t0, bob, BlockBrokenData{BlockCode: "game:rock-granite"}),
-		ev("6", TypeCreatureKilled, t0, alice, CreatureKilledData{EntityCode: "game:wolf-male"}),
-		ev("7", TypeChatMessage, t0, alice, ChatMessageData{Length: 5}),
+		ev("5", TypeBlockPlaced, t0, bob, BlockPlacedData{BlockCode: "game:planks-oak"}),
+		ev("6", TypeBlockPlaced, t0, alice, BlockPlacedData{BlockCode: "game:planks-oak"}),
+		ev("7", TypeCreatureKilled, t0, alice, CreatureKilledData{EntityCode: "game:wolf-male"}),
+		ev("8", TypeChatMessage, t0, alice, ChatMessageData{Length: 5}),
 	})
-
-	minute := t0.Truncate(time.Minute)
-	want := map[CounterKey]int64{
-		{"uid-alice", ActionBlockBroken, "game:rock-granite", minute}:                  2,
-		{"uid-alice", ActionBlockBroken, "game:soil-low-normal", minute}:               1,
-		{"uid-alice", ActionBlockBroken, "game:rock-granite", minute.Add(time.Minute)}: 1,
-		{"uid-bob", ActionBlockBroken, "game:rock-granite", minute}:                    1,
-		{"uid-alice", ActionCreatureKilled, "game:wolf-male", minute}:                  1,
-		{"uid-alice", ActionChatMessage, "", minute}:                                   1,
-	}
-	if len(p.Counters) != len(want) {
-		t.Fatalf("got %d counter rows, want %d: %v", len(p.Counters), len(want), p.Counters)
-	}
-	for k, n := range want {
-		if p.Counters[k] != n {
-			t.Errorf("counter %+v = %d, want %d", k, p.Counters[k], n)
-		}
-	}
 	if len(p.Skipped) != 0 {
 		t.Errorf("unexpected skips: %v", p.Skipped)
+	}
+
+	// Discrete events in batch order, then each player's blocks: placed before broken.
+	want := []string{events.CreatureKilled, events.ChatMessageSent, events.BlocksPlaced, events.BlocksBroken, events.BlocksPlaced}
+	if got := types(p); !slices.Equal(got, want) {
+		t.Fatalf("event types = %v, want %v", got, want)
+	}
+
+	broken := p.Events[3].Payload.(events.BlocksPayload)
+	minute := t0.Truncate(time.Minute)
+	wantCounts := []events.BlockCount{
+		{Minute: minute, Code: "game:rock-granite", Count: 2},
+		{Minute: minute, Code: "game:soil-low-normal", Count: 1},
+		{Minute: minute.Add(time.Minute), Code: "game:rock-granite", Count: 1},
+	}
+	if broken.PlayerUID != "uid-alice" || !broken.At.Equal(t0) || !slices.Equal(broken.Counts, wantCounts) {
+		t.Errorf("alice's blocks broken = %+v, want counts %+v from %v", broken, wantCounts, t0)
+	}
+	if broken.Total() != 4 {
+		t.Errorf("total = %d, want 4", broken.Total())
+	}
+	if bobs := p.Events[4].Payload.(events.BlocksPayload); bobs.PlayerUID != "uid-bob" || bobs.Total() != 1 {
+		t.Errorf("bob's blocks placed = %+v", bobs)
 	}
 }
 
@@ -57,14 +75,14 @@ func TestBuildPvPDeathRecordsKiller(t *testing.T) {
 			KillerEntityCode: "game:player", KillerPlayer: bob, SourceEntityCode: "game:arrow-flint",
 		}),
 	})
-	if len(p.Deaths) != 1 {
-		t.Fatalf("got %d deaths, want 1", len(p.Deaths))
+	if len(p.Events) != 1 || p.Events[0].Type != events.PlayerDied {
+		t.Fatalf("events = %+v, want one death", p.Events)
 	}
-	d := p.Deaths[0]
-	if d.PlayerUID != "uid-alice" || d.KillerPlayerUID != "uid-bob" || !d.PvP || d.SourceEntityCode != "game:arrow-flint" {
-		t.Errorf("unexpected death row: %+v", d)
+	d := p.Events[0].Payload.(events.PlayerDiedPayload)
+	if d.EventID != "1" || d.PlayerUID != "uid-alice" || d.KillerPlayerUID != "uid-bob" || !d.PvP || d.SourceEntityCode != "game:arrow-flint" {
+		t.Errorf("unexpected death: %+v", d)
 	}
-	// The killer must be upserted too, or the foreign key fails.
+	// The killer was there: they're a player of the world too.
 	if _, ok := p.Players["uid-bob"]; !ok {
 		t.Error("killer missing from Players")
 	}
@@ -83,11 +101,29 @@ func TestBuildTracksPlayersAndFirstJoin(t *testing.T) {
 	if !seen.FirstSeen.Equal(t0) || !seen.LastSeen.Equal(t0.Add(time.Minute)) {
 		t.Errorf("first/last seen = %v / %v", seen.FirstSeen, seen.LastSeen)
 	}
-	if seen.FirstJoinedAt == nil || !seen.FirstJoinedAt.Equal(t0.Add(time.Second)) {
-		t.Errorf("FirstJoinedAt = %v", seen.FirstJoinedAt)
+	want := []string{events.PlayerJoined, events.PlayerFirstJoined, events.PlayerLeft}
+	if got := types(p); !slices.Equal(got, want) {
+		t.Fatalf("event types = %v, want %v", got, want)
 	}
-	if len(p.Joins) != 1 || len(p.Leaves) != 1 {
-		t.Errorf("joins=%d leaves=%d, want 1 and 1", len(p.Joins), len(p.Leaves))
+	if j := p.Events[0].Payload.(events.PlayerJoinedPayload); j.Role != "suplayer" || !j.At.Equal(t0) {
+		t.Errorf("join = %+v", j)
+	}
+}
+
+func TestBuildServerStart(t *testing.T) {
+	seed := int64(42)
+	p := Build([]Event{ev("1", TypeServerStart, t0, nil, ServerStartData{
+		GameVersion: "1.21.0", WorldName: "Brightwater", Seed: &seed, DefaultSpawn: &Position{X: 100, Y: 110, Z: 200},
+	})})
+	if p.World == nil || p.World.WorldName != "Brightwater" || *p.World.SpawnX != 100 || *p.World.SpawnZ != 200 {
+		t.Errorf("world = %+v", p.World)
+	}
+	if len(p.Events) != 1 {
+		t.Fatalf("events = %+v", p.Events)
+	}
+	s := p.Events[0].Payload.(events.ServerStartedPayload)
+	if s.WorldName != "Brightwater" || *s.Seed != 42 || *s.SpawnX != 100 || s.EventID != "1" {
+		t.Errorf("server started = %+v", s)
 	}
 }
 
@@ -116,18 +152,21 @@ func TestBuildKeepsLatestSnapshotPerMinute(t *testing.T) {
 }
 
 func TestBuildSkipsUnusableEvents(t *testing.T) {
-	events := []Event{
+	batch := []Event{
 		ev("1", "some_future_event", t0, alice, nil),
 		ev("2", TypeBlockBroken, t0, nil, BlockBrokenData{BlockCode: "game:rock-granite"}),
 		{ID: "3", Type: TypeBlockPlaced, OccurredAt: t0, Player: alice, Data: json.RawMessage(`{"block_code": 5}`)},
 		ev("4", TypeBlockPlaced, t0, alice, BlockPlacedData{BlockCode: "game:planks-oak"}),
 	}
-	p := Build(events)
-	if got := p.Stored(len(events)); got != 1 {
+	p := Build(batch)
+	if got := p.Stored(len(batch)); got != 1 {
 		t.Errorf("stored = %d, want 1 (skipped: %v)", got, p.Skipped)
 	}
 	if len(p.Skipped) != 3 {
 		t.Errorf("want 3 distinct skip reasons, got %v", p.Skipped)
+	}
+	if got := types(p); !slices.Equal(got, []string{events.BlocksPlaced}) {
+		t.Errorf("event types = %v, want only the good block", got)
 	}
 }
 

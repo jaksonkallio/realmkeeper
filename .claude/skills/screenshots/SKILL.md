@@ -53,7 +53,7 @@ UPDATE worlds w SET
 
 ## 4. Wait about an hour
 
-- **The Chronicle** builds one realm at a time; the current realm's is done when `chronicle_progress` has a row for its world id, after a few minutes.
+- **The Chronicle**'s titles are judged one realm at a time, after the judges' first minute; a realm's are caught up when `title_judging.judged_through` for its world id is within about 12 minutes of now (about 20 seconds of judging per realm). Everything else appears within seconds.
 - **A player page's vitals charts** show the last hour, from live play only, so they need the live run going for about an hour before they look full.
 - **The map's trails** are kept in memory: restarting the backend clears them, and they take a few minutes to build again.
 

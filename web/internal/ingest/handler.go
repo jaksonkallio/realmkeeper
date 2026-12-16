@@ -24,7 +24,7 @@ type Result struct {
 	Skipped map[string]int `json:"skipped,omitempty"`
 }
 
-// Notifier is told which players' stats changed after a batch is stored, to drive live views.
+// Notifier is told which players' state changed after a batch is stored, to drive live views.
 // Implemented by live.Hub.
 type Notifier interface {
 	PlayersChanged(worldID string, playerUIDs []string)
@@ -45,15 +45,22 @@ type TrailRecorder interface {
 	RecordTrail(worldID string, points []TrailPoint)
 }
 
+// Waker is told a batch appended events, so projectors catch up now rather than at their next
+// poll. Implemented by projection.Runner.
+type Waker interface {
+	Nudge()
+}
+
 type Handler struct {
 	ing    Ingester
 	notify Notifier      // may be nil
 	trail  TrailRecorder // may be nil
+	wake   Waker         // may be nil
 	log    *slog.Logger
 }
 
-func NewHandler(ing Ingester, notify Notifier, trail TrailRecorder, log *slog.Logger) *Handler {
-	return &Handler{ing: ing, notify: notify, trail: trail, log: log}
+func NewHandler(ing Ingester, notify Notifier, trail TrailRecorder, wake Waker, log *slog.Logger) *Handler {
+	return &Handler{ing: ing, notify: notify, trail: trail, wake: wake, log: log}
 }
 
 // PostEvents handles POST /api/v1/events.
@@ -82,7 +89,12 @@ func (h *Handler) PostEvents(c *echo.Context) error {
 	h.log.Debug("ingested batch", "server_id", b.ServerID, "world_id", b.WorldID,
 		"received", res.Received, "stored", res.Stored, "duplicates", res.Duplicates)
 
-	// Only after the commit, so anything a live view re-reads already includes this batch.
+	if h.wake != nil && res.Stored > 0 {
+		h.wake.Nudge()
+	}
+	// Only after the commit, so anything a live view re-reads already includes this batch's
+	// state (snapshots, factions). Its events reach the stats once projected, and the stats
+	// projector tells the live views again then.
 	if h.trail != nil && res.Stored > 0 {
 		if points := trailPoints(b.Events); len(points) > 0 {
 			h.trail.RecordTrail(b.WorldID, points)

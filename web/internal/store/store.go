@@ -9,13 +9,16 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jaksonkallio/monotonic/pkg/monotonic"
 	mpg "github.com/jaksonkallio/monotonic/pkg/store/postgres"
 
+	"github.com/jaksonkallio/realmkeeper/web/internal/events"
 	"github.com/jaksonkallio/realmkeeper/web/internal/ingest"
 )
 
 type Store struct {
-	pool *pgxpool.Pool
+	pool   *pgxpool.Pool
+	events *mpg.Store
 }
 
 // Open connects to Postgres. databaseURL is a libpq-style URL or DSN; any extra parameter such
@@ -29,23 +32,30 @@ func Open(ctx context.Context, databaseURL string) (*Store, error) {
 		pool.Close()
 		return nil, fmt.Errorf("connecting to postgres: %w", err)
 	}
-	return &Store{pool: pool}, nil
+	return &Store{pool: pool, events: mpg.New(pool)}, nil
 }
 
 func (s *Store) Close() { s.pool.Close() }
 
 func (s *Store) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
 
+// Events is the world event log (Monotonic's events table).
+func (s *Store) Events() *mpg.Store { return s.events }
+
 // ProjectorBackend keeps Monotonic projectors' cursors (projector_state) in this database, and
 // runs each projector batch in a transaction on it.
 func (s *Store) ProjectorBackend() *mpg.ProjectorBackend { return mpg.NewProjectorBackend(s.pool) }
 
-// Ingest writes one batch atomically. Events whose id was already ingested are ignored, which
+// Ingest stores one batch atomically: it updates the state tables and appends the batch's events
+// to the world's log, in one transaction. Events whose id was already ingested are ignored, which
 // makes a retried batch (the mod delivers at least once) a no-op instead of a double count.
 func (s *Store) Ingest(ctx context.Context, b *ingest.Batch) (ingest.Result, error) {
 	res := ingest.Result{Received: len(b.Events)}
 
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	// READ COMMITTED, which appending to the log requires (see mpg.Store.AppendNextTx).
+	err := pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+		// Locking the worlds row first serializes batches for one world, which the faction diff
+		// below relies on.
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO worlds (world_id, server_id, mod_version) VALUES ($1, $2, $3)
 			ON CONFLICT (world_id) DO UPDATE
@@ -67,8 +77,22 @@ func (s *Store) Ingest(ctx context.Context, b *ingest.Batch) (ingest.Result, err
 		res.Stored = plan.Stored(len(fresh))
 		res.Skipped = plan.Skipped
 
-		if err := writePlan(ctx, tx, b.WorldID, plan); err != nil {
+		if err := writeState(ctx, tx, b.WorldID, plan); err != nil {
 			return err
+		}
+		factionEvents, err := writeGroupStates(ctx, tx, b.WorldID, plan)
+		if err != nil {
+			return err
+		}
+
+		// Last, because it holds the log's global lock until commit.
+		pending := make([]monotonic.PendingEvent, 0, len(plan.Events)+len(factionEvents))
+		for _, e := range plan.Events {
+			pending = append(pending, events.New(b.WorldID, e.Type, e.Payload))
+		}
+		pending = append(pending, factionEvents...)
+		if _, err := s.events.AppendNextTx(ctx, tx, pending...); err != nil {
+			return fmt.Errorf("appending events: %w", err)
 		}
 		return nil
 	})
@@ -114,16 +138,10 @@ func claimEvents(ctx context.Context, tx pgx.Tx, b *ingest.Batch) ([]ingest.Even
 	return fresh, len(b.Events) - len(fresh), nil
 }
 
-// writePlan queues every write into one pgx batch: a single round trip, executed in order, so
-// players exist before the rows that reference them.
-func writePlan(ctx context.Context, tx pgx.Tx, worldID string, p *ingest.Plan) error {
+// writeState queues the batch's state writes into one pgx batch: a single round trip, executed in
+// order, so players exist before the rows that reference them.
+func writeState(ctx context.Context, tx pgx.Tx, worldID string, p *ingest.Plan) error {
 	batch := &pgx.Batch{}
-
-	// Any batch with a player can append to the chronicle logs (an arrival, a death, a faction
-	// joined, a milestone), so it takes their order lock first.
-	if len(p.Players) > 0 {
-		batch.Queue(logOrderLock)
-	}
 
 	if p.World != nil {
 		batch.Queue(`UPDATE worlds SET world_name = $2, seed = $3, game_version = $4,
@@ -146,67 +164,14 @@ func writePlan(ctx context.Context, tx pgx.Tx, worldID string, p *ingest.Plan) e
 				first_seen_at = LEAST(players.first_seen_at, excluded.first_seen_at),
 				last_seen_at  = GREATEST(players.last_seen_at, excluded.last_seen_at)`,
 			uid, pl.Name, pl.FirstSeen, pl.LastSeen)
-		// The first batch to see a player in a world records their arrival, once.
-		arrived := pl.FirstSeen
-		if pl.FirstJoinedAt != nil {
-			arrived = *pl.FirstJoinedAt
-		}
-		batch.Queue(`INSERT INTO player_arrivals (world_id, player_uid, arrived_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
-			worldID, uid, arrived)
 		batch.Queue(`
-			INSERT INTO world_players (world_id, player_uid, first_joined_at, first_seen_at, last_seen_at) VALUES ($1, $2, $3, $4, $5)
+			INSERT INTO world_players (world_id, player_uid, first_seen_at, last_seen_at) VALUES ($1, $2, $3, $4)
 			ON CONFLICT (world_id, player_uid) DO UPDATE SET
-				first_joined_at = COALESCE(world_players.first_joined_at, excluded.first_joined_at),
-				first_seen_at   = LEAST(world_players.first_seen_at, excluded.first_seen_at),
-				last_seen_at    = GREATEST(world_players.last_seen_at, excluded.last_seen_at)`,
-			worldID, uid, pl.FirstJoinedAt, pl.FirstSeen, pl.LastSeen)
+				first_seen_at = LEAST(world_players.first_seen_at, excluded.first_seen_at),
+				last_seen_at  = GREATEST(world_players.last_seen_at, excluded.last_seen_at)`,
+			worldID, uid, pl.FirstSeen, pl.LastSeen)
 	}
 
-	for _, uid := range p.SortedGroupPlayerUIDs() {
-		queueGroupState(batch, worldID, uid, p.Groups[uid])
-	}
-
-	for _, k := range p.SortedCounterKeys() {
-		batch.Queue(`
-			INSERT INTO player_action_counts (world_id, player_uid, action, subject, bucket, count) VALUES ($1, $2, $3, $4, $5, $6)
-			ON CONFLICT (world_id, player_uid, action, subject, bucket) DO UPDATE
-			SET count = player_action_counts.count + excluded.count`,
-			worldID, k.PlayerUID, k.Action, k.Subject, k.Bucket, p.Counters[k])
-	}
-
-	for _, j := range p.Joins {
-		batch.Queue(`
-			INSERT INTO player_joins (event_id, world_id, player_uid, occurred_at, game_total_days, x, y, z, dimension, role)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT DO NOTHING`,
-			baseArgs(j.Base, worldID, j.PlayerUID, nullIfEmpty(j.Role))...)
-	}
-	for _, l := range p.Leaves {
-		batch.Queue(`
-			INSERT INTO player_leaves (event_id, world_id, player_uid, occurred_at, game_total_days, x, y, z, dimension, reason, session_seconds)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT DO NOTHING`,
-			baseArgs(l.Base, worldID, l.PlayerUID, nullIfEmpty(l.Reason), l.SessionSeconds)...)
-	}
-	for _, d := range p.Deaths {
-		batch.Queue(`
-			INSERT INTO player_deaths (event_id, world_id, player_uid, occurred_at, game_total_days, x, y, z, dimension,
-				damage_source, damage_type, pvp, killer_player_uid, killer_entity_code, source_entity_code)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) ON CONFLICT DO NOTHING`,
-			baseArgs(d.Base, worldID, d.PlayerUID,
-				nullIfEmpty(d.DamageSource), nullIfEmpty(d.DamageType), d.PvP,
-				nullIfEmpty(d.KillerPlayerUID), nullIfEmpty(d.KillerEntityCode), nullIfEmpty(d.SourceEntityCode))...)
-	}
-	for _, r := range p.Respawns {
-		batch.Queue(`
-			INSERT INTO player_respawns (event_id, world_id, player_uid, occurred_at, game_total_days, x, y, z, dimension)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT DO NOTHING`,
-			baseArgs(r.Base, worldID, r.PlayerUID)...)
-	}
-	for _, l := range p.Lifecycle {
-		batch.Queue(`
-			INSERT INTO server_lifecycle_events (event_id, world_id, occurred_at, game_total_days, kind, game_version)
-			VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING`,
-			l.EventID, worldID, l.OccurredAt, l.GameTotalDays, l.Kind, nullIfEmpty(l.GameVersion))
-	}
 	for _, s := range p.Snapshots {
 		x, y, z, dim := posArgs(s.Position)
 		// One row per player per minute, holding the latest sample. The WHERE keeps a sample that
@@ -225,111 +190,128 @@ func writePlan(ctx context.Context, tx pgx.Tx, worldID string, p *ingest.Plan) e
 			nullIfEmpty(s.GameMode), s.Health, s.MaxHealth, s.Saturation)
 	}
 
-	if len(p.Players) > 0 {
-		queueMilestones(batch, worldID, p)
-	}
-
 	if batch.Len() == 0 {
 		return nil
 	}
 	if err := tx.SendBatch(ctx, batch).Close(); err != nil {
-		return fmt.Errorf("writing stats: %w", err)
+		return fmt.Errorf("writing state: %w", err)
 	}
 	return nil
 }
 
-// queueMilestones records every Milestones threshold that the batch's players have reached and
-// that isn't recorded yet, dated to the player's latest event in the batch. It is queued last, so
-// the totals include this batch.
-func queueMilestones(batch *pgx.Batch, worldID string, p *ingest.Plan) {
-	uids := p.SortedPlayerUIDs()
-	at := make([]time.Time, len(uids))
-	for i, uid := range uids {
-		at[i] = p.Players[uid].LastSeen
+// writeGroupStates replaces each player's group memberships with the batch's newest state, where
+// it is newer than what is stored, and returns faction-joined and faction-left events for the
+// difference. An older snapshot arriving late changes nothing. Batches for one world are
+// serialized (each starts by upserting the worlds row), so the read-then-write can't interleave
+// with another batch's.
+func writeGroupStates(ctx context.Context, tx pgx.Tx, worldID string, p *ingest.Plan) ([]monotonic.PendingEvent, error) {
+	uids := p.SortedGroupPlayerUIDs()
+	if len(uids) == 0 {
+		return nil, nil
 	}
-	batch.Queue(`
-		INSERT INTO player_milestones (world_id, player_uid, kind, threshold, reached_at)
-		SELECT $1, t.player_uid, t.kind, th, t.at
-		FROM (
-			-- Play time is counted in stored snapshot minutes, like everywhere else on the site.
-			SELECT b.player_uid, b.at, 'hours' AS kind, $4::bigint[] AS thresholds,
-				(SELECT count(*) FROM player_snapshots s WHERE s.world_id = $1 AND s.player_uid = b.player_uid) / 60 AS total
-			FROM unnest($2::text[], $3::timestamptz[]) AS b(player_uid, at)
-			UNION ALL
-			SELECT b.player_uid, b.at, 'placed', $5::bigint[],
-				(SELECT coalesce(sum(count), 0) FROM player_action_counts c
-				 WHERE c.world_id = $1 AND c.player_uid = b.player_uid AND c.action = 'block_placed')
-			FROM unnest($2::text[], $3::timestamptz[]) AS b(player_uid, at)
-		) t CROSS JOIN LATERAL unnest(t.thresholds) AS th
-		WHERE t.total >= th
-		ORDER BY t.at, t.player_uid, t.kind, th
-		ON CONFLICT DO NOTHING`,
-		worldID, uids, at, Milestones.Hours, Milestones.BlocksPlaced)
-}
 
-// groupStateIsNewer is true when the state observed at $3 is newer than what world_players
-// records for player $2 in world $1. Each statement below re-checks it, and the last one
-// advances the timestamp, so a late, older snapshot changes nothing.
-const groupStateIsNewer = `EXISTS (SELECT 1 FROM world_players wp WHERE wp.world_id = $1 AND wp.player_uid = $2
-	AND (wp.groups_observed_at IS NULL OR wp.groups_observed_at < $3))`
-
-// queueGroupState replaces a player's group memberships with the given state, if it is newer.
-// Batches for one world are already serialized (each starts by upserting the worlds row), so the
-// check-then-write sequence can't interleave with another batch's.
-func queueGroupState(batch *pgx.Batch, worldID, playerUID string, s ingest.GroupState) {
-	groups := append([]ingest.GroupMembership(nil), s.Groups...)
-	sort.Slice(groups, func(i, j int) bool { return groups[i].GroupUID < groups[j].GroupUID })
-
-	uids := make([]int32, len(groups))
-	levels := make([]string, len(groups))
-	for i, g := range groups {
-		uids[i], levels[i] = int32(g.GroupUID), g.Level
-		name := g.Name
-		if name == "" {
-			name = fmt.Sprintf("Group %d", g.GroupUID)
+	type stored struct {
+		observedAt *time.Time
+		groups     map[int]bool
+	}
+	current := make(map[string]stored, len(uids))
+	rows, err := tx.Query(ctx, `
+		SELECT wp.player_uid, wp.groups_observed_at, coalesce(array_agg(m.group_uid) FILTER (WHERE m.group_uid IS NOT NULL), '{}')
+		FROM world_players wp
+		LEFT JOIN player_group_members m USING (world_id, player_uid)
+		WHERE wp.world_id = $1 AND wp.player_uid = ANY($2)
+		GROUP BY wp.player_uid, wp.groups_observed_at`, worldID, uids)
+	if err != nil {
+		return nil, fmt.Errorf("reading group memberships: %w", err)
+	}
+	var uid string
+	var observedAt *time.Time
+	var groups []int32
+	if _, err := pgx.ForEachRow(rows, []any{&uid, &observedAt, &groups}, func() error {
+		s := stored{observedAt: observedAt, groups: map[int]bool{}}
+		for _, g := range groups {
+			s.groups[int(g)] = true
 		}
-		// Name and heraldry take the newest report; an older snapshot arriving late leaves them.
-		batch.Queue(`
-			INSERT INTO player_groups (world_id, group_uid, name, first_seen_at, last_seen_at,
-				primary_color, secondary_color, crest, motto)
-			VALUES ($1, $2, $3, $4, $4, $5, $6, $7, $8)
-			ON CONFLICT (world_id, group_uid) DO UPDATE SET
-				name            = CASE WHEN excluded.last_seen_at >= player_groups.last_seen_at THEN excluded.name ELSE player_groups.name END,
-				primary_color   = CASE WHEN excluded.last_seen_at >= player_groups.last_seen_at THEN excluded.primary_color ELSE player_groups.primary_color END,
-				secondary_color = CASE WHEN excluded.last_seen_at >= player_groups.last_seen_at THEN excluded.secondary_color ELSE player_groups.secondary_color END,
-				crest           = CASE WHEN excluded.last_seen_at >= player_groups.last_seen_at THEN excluded.crest ELSE player_groups.crest END,
-				motto           = CASE WHEN excluded.last_seen_at >= player_groups.last_seen_at THEN excluded.motto ELSE player_groups.motto END,
-				first_seen_at   = LEAST(player_groups.first_seen_at, excluded.first_seen_at),
-				last_seen_at    = GREATEST(player_groups.last_seen_at, excluded.last_seen_at)`,
-			worldID, g.GroupUID, name, s.ObservedAt,
-			nullIfEmpty(g.Style.PrimaryColor), nullIfEmpty(g.Style.SecondaryColor), nullIfEmpty(g.Style.Crest), nullIfEmpty(g.Style.Motto))
+		current[uid] = s
+		return nil
+	}); err != nil {
+		return nil, fmt.Errorf("reading group memberships: %w", err)
 	}
-	batch.Queue(`DELETE FROM player_group_members WHERE world_id = $1 AND player_uid = $2 AND `+groupStateIsNewer,
-		worldID, playerUID, s.ObservedAt)
-	batch.Queue(`
-		INSERT INTO player_group_members (world_id, group_uid, player_uid, level)
-		SELECT $1, g.uid, $2, g.level FROM unnest($4::int[], $5::text[]) AS g(uid, level)
-		WHERE `+groupStateIsNewer,
-		worldID, playerUID, s.ObservedAt, uids, levels)
-	// History is a log of every faction the player has been seen in, whatever the order snapshots
-	// arrive in: even a late, older snapshot is evidence of a membership. The first sighting is
-	// the one recorded; a later batch never revises it.
-	batch.Queue(`
-		INSERT INTO player_group_history (world_id, group_uid, player_uid, first_seen_at)
-		SELECT $1, g.uid, $2, $3 FROM unnest($4::int[]) AS g(uid)
-		ON CONFLICT (world_id, player_uid, group_uid) DO NOTHING`,
-		worldID, playerUID, s.ObservedAt, uids)
-	batch.Queue(`UPDATE world_players SET groups_observed_at = $3 WHERE world_id = $1 AND player_uid = $2
-		AND (groups_observed_at IS NULL OR groups_observed_at < $3)`,
-		worldID, playerUID, s.ObservedAt)
+
+	batch := &pgx.Batch{}
+	var out []monotonic.PendingEvent
+	for _, uid := range uids {
+		state, was := p.Groups[uid], current[uid]
+		if was.observedAt != nil && !state.ObservedAt.After(*was.observedAt) {
+			continue
+		}
+		groups := append([]ingest.GroupMembership(nil), state.Groups...)
+		sort.Slice(groups, func(i, j int) bool { return groups[i].GroupUID < groups[j].GroupUID })
+
+		ids := make([]int32, len(groups))
+		levels := make([]string, len(groups))
+		now := map[int]bool{}
+		for i, g := range groups {
+			ids[i], levels[i] = int32(g.GroupUID), g.Level
+			now[g.GroupUID] = true
+			queueGroup(batch, worldID, state.ObservedAt, g)
+			if !was.groups[g.GroupUID] {
+				out = append(out, events.New(worldID, events.FactionJoined, events.FactionJoinedPayload{
+					PlayerUID: uid, GroupUID: g.GroupUID, Level: g.Level, At: state.ObservedAt,
+				}))
+			}
+		}
+		left := make([]int, 0, len(was.groups))
+		for g := range was.groups {
+			if !now[g] {
+				left = append(left, g)
+			}
+		}
+		sort.Ints(left)
+		for _, g := range left {
+			out = append(out, events.New(worldID, events.FactionLeft, events.FactionLeftPayload{
+				PlayerUID: uid, GroupUID: g, At: state.ObservedAt,
+			}))
+		}
+
+		batch.Queue(`DELETE FROM player_group_members WHERE world_id = $1 AND player_uid = $2`, worldID, uid)
+		batch.Queue(`
+			INSERT INTO player_group_members (world_id, group_uid, player_uid, level)
+			SELECT $1, g.uid, $2, g.level FROM unnest($3::int[], $4::text[]) AS g(uid, level)`,
+			worldID, uid, ids, levels)
+		batch.Queue(`UPDATE world_players SET groups_observed_at = $3 WHERE world_id = $1 AND player_uid = $2`,
+			worldID, uid, state.ObservedAt)
+	}
+	if batch.Len() == 0 {
+		return nil, nil
+	}
+	if err := tx.SendBatch(ctx, batch).Close(); err != nil {
+		return nil, fmt.Errorf("writing group memberships: %w", err)
+	}
+	return out, nil
 }
 
-// baseArgs builds the argument list shared by player discrete tables:
-// event_id, world_id, player_uid, occurred_at, game_total_days, x, y, z, dimension, then extra.
-func baseArgs(b ingest.Base, worldID, playerUID string, extra ...any) []any {
-	x, y, z, dim := posArgs(b.Position)
-	args := []any{b.EventID, worldID, playerUID, b.OccurredAt, b.GameTotalDays, x, y, z, dim}
-	return append(args, extra...)
+// queueGroup upserts a group's name and heraldry as seen at observedAt; an older sighting
+// arriving late leaves the newer one.
+func queueGroup(batch *pgx.Batch, worldID string, observedAt time.Time, g ingest.GroupMembership) {
+	name := g.Name
+	if name == "" {
+		name = fmt.Sprintf("Group %d", g.GroupUID)
+	}
+	batch.Queue(`
+		INSERT INTO player_groups (world_id, group_uid, name, first_seen_at, last_seen_at,
+			primary_color, secondary_color, crest, motto)
+		VALUES ($1, $2, $3, $4, $4, $5, $6, $7, $8)
+		ON CONFLICT (world_id, group_uid) DO UPDATE SET
+			name            = CASE WHEN excluded.last_seen_at >= player_groups.last_seen_at THEN excluded.name ELSE player_groups.name END,
+			primary_color   = CASE WHEN excluded.last_seen_at >= player_groups.last_seen_at THEN excluded.primary_color ELSE player_groups.primary_color END,
+			secondary_color = CASE WHEN excluded.last_seen_at >= player_groups.last_seen_at THEN excluded.secondary_color ELSE player_groups.secondary_color END,
+			crest           = CASE WHEN excluded.last_seen_at >= player_groups.last_seen_at THEN excluded.crest ELSE player_groups.crest END,
+			motto           = CASE WHEN excluded.last_seen_at >= player_groups.last_seen_at THEN excluded.motto ELSE player_groups.motto END,
+			first_seen_at   = LEAST(player_groups.first_seen_at, excluded.first_seen_at),
+			last_seen_at    = GREATEST(player_groups.last_seen_at, excluded.last_seen_at)`,
+		worldID, g.GroupUID, name, observedAt,
+		nullIfEmpty(g.Style.PrimaryColor), nullIfEmpty(g.Style.SecondaryColor), nullIfEmpty(g.Style.Crest), nullIfEmpty(g.Style.Motto))
 }
 
 func posArgs(p *ingest.Position) (x, y, z, dim any) {

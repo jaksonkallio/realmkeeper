@@ -7,243 +7,110 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jaksonkallio/monotonic/pkg/monotonic"
+
+	"github.com/jaksonkallio/realmkeeper/web/internal/events"
 )
 
-// The Chronicle's storage. Ingest (and the title judge) append facts to append-only logs; the
-// chronicle package projects each log into chronicle_entries with a Monotonic projector. This file
-// has the log readers, the writes those projectors make inside their transactions, and the reads
-// the site makes of the result.
+// The Chronicle's storage: what the judges read and append, the writes the chronicle projectors
+// make inside their transactions, and the reads the site makes of the result.
 
-// logOrderLock serializes appends to every chronicle log, so seq order is commit order: a reader
-// that has seen seq N can never later find a row below N. Without it, two transactions could take
-// seqs 100 and 101, 101 could commit first, and a projector reading past 101 would skip 100 for
-// good. The two-int4 form keeps clear of golang-migrate's bigint advisory lock; 0x524B4C47 is "RKLG".
-const logOrderLock = `SELECT pg_advisory_xact_lock(1380666439, 1)`
-
-// lockLogs takes logOrderLock until tx ends. Ingest takes it after its worlds row lock, and
-// nothing takes them in the other order, so the two can't deadlock.
-func lockLogs(ctx context.Context, tx pgx.Tx) error {
-	if _, err := tx.Exec(ctx, logOrderLock); err != nil {
-		return fmt.Errorf("locking chronicle logs: %w", err)
-	}
-	return nil
-}
-
-// Milestone kinds (player_milestones.kind).
+// Milestone kinds: the subject of a milestone entry, and the start of its key.
 const (
 	MilestoneHours        = "hours"
 	MilestoneBlocksPlaced = "placed"
 )
 
-// MilestoneThresholds are the running totals worth recording when first reached.
+// MilestoneThresholds are the running totals worth chronicling when first reached.
 type MilestoneThresholds struct {
 	Hours        []int64
 	BlocksPlaced []int64
 }
 
-// Milestones are the thresholds ingest records. Adding one only affects totals reached from then
-// on: facts already in the log are never revised.
+// Milestones are the thresholds chronicled. Changing them only affects totals reached from then
+// on, unless the projector (or, for hours, the playtime judge's memory) is rebuilt.
 var Milestones = MilestoneThresholds{
 	Hours:        []int64{10, 25, 50, 100, 250, 500, 1000},
 	BlocksPlaced: []int64{1000, 10000, 50000, 100000, 500000},
 }
 
-// --- The logs ---------------------------------------------------------------------------------
+// --- The judges ---------------------------------------------------------------------------------
 
-// Log reads one append-only log in seq order. It implements monotonic.EventLogReader[E].
-type Log[E any] struct {
-	pool *pgxpool.Pool
-	// query selects the log's rows from an alias with a seq column; Log adds the WHERE and ORDER.
-	query string
-	scan  func(pgx.CollectableRow) (E, error)
-}
-
-// LoadEvents returns up to limit rows after seq afterCounter, oldest first. A limit of 0 is none.
-func (l Log[E]) LoadEvents(ctx context.Context, afterCounter int64, limit int) ([]E, error) {
-	rows, err := l.pool.Query(ctx, l.query+` WHERE l.seq > $1 ORDER BY l.seq LIMIT nullif($2, 0)`, afterCounter, limit)
-	if err != nil {
-		return nil, err
-	}
-	return pgx.CollectRows(rows, l.scan)
-}
-
-// LoggedDeath is a row of player_deaths.
-type LoggedDeath struct {
-	Seq              int64
-	WorldID          string
-	EventID          string
-	At               time.Time
-	PlayerUID        string
-	KillerPlayerUID  string
-	KillerEntityCode string
-	DamageSource     string
-	DamageType       string
-}
-
-func (d LoggedDeath) ProjectorCounter() int64 { return d.Seq }
-
-func (s *Store) DeathLog() Log[LoggedDeath] {
-	return Log[LoggedDeath]{pool: s.pool, query: `
-		SELECT l.seq, l.world_id, l.event_id, l.occurred_at, l.player_uid, coalesce(l.killer_player_uid, ''),
-			coalesce(l.killer_entity_code, ''), coalesce(l.damage_source, ''), coalesce(l.damage_type, '')
-		FROM player_deaths l`,
-		scan: func(r pgx.CollectableRow) (LoggedDeath, error) {
-			var d LoggedDeath
-			err := r.Scan(&d.Seq, &d.WorldID, &d.EventID, &d.At, &d.PlayerUID, &d.KillerPlayerUID, &d.KillerEntityCode, &d.DamageSource, &d.DamageType)
-			return d, err
-		}}
-}
-
-// Arrival is a row of player_arrivals.
-type Arrival struct {
-	Seq       int64
-	WorldID   string
-	PlayerUID string
-	At        time.Time
-	// FirstInWorld is true for the world's earliest arrival in the log, which is when the
-	// Chronicle says the world began. WorldBegan is when this service first saw the world, or
-	// this arrival if that was earlier: a world first seen in a batch of older events began no
-	// later than the first of them.
-	FirstInWorld bool
-	WorldBegan   time.Time
-}
-
-func (a Arrival) ProjectorCounter() int64 { return a.Seq }
-
-func (s *Store) ArrivalLog() Log[Arrival] {
-	return Log[Arrival]{pool: s.pool, query: `
-		SELECT l.seq, l.world_id, l.player_uid, l.arrived_at,
-			NOT EXISTS (SELECT 1 FROM player_arrivals e WHERE e.world_id = l.world_id AND e.seq < l.seq),
-			least(w.first_seen_at, l.arrived_at)
-		FROM player_arrivals l JOIN worlds w USING (world_id)`,
-		scan: func(r pgx.CollectableRow) (Arrival, error) {
-			var a Arrival
-			err := r.Scan(&a.Seq, &a.WorldID, &a.PlayerUID, &a.At, &a.FirstInWorld, &a.WorldBegan)
-			return a, err
-		}}
-}
-
-// FactionJoin is a row of player_group_history: a player first seen in a faction.
-type FactionJoin struct {
-	Seq       int64
-	WorldID   string
-	GroupUID  int
-	PlayerUID string
-	At        time.Time
-	// Founder is true for the faction's first member in the log: they founded it.
-	Founder bool
-}
-
-func (j FactionJoin) ProjectorCounter() int64 { return j.Seq }
-
-func (s *Store) FactionJoinLog() Log[FactionJoin] {
-	return Log[FactionJoin]{pool: s.pool, query: `
-		SELECT l.seq, l.world_id, l.group_uid, l.player_uid, l.first_seen_at,
-			NOT EXISTS (SELECT 1 FROM player_group_history e WHERE e.world_id = l.world_id AND e.group_uid = l.group_uid AND e.seq < l.seq)
-		FROM player_group_history l`,
-		scan: func(r pgx.CollectableRow) (FactionJoin, error) {
-			var j FactionJoin
-			err := r.Scan(&j.Seq, &j.WorldID, &j.GroupUID, &j.PlayerUID, &j.At, &j.Founder)
-			return j, err
-		}}
-}
-
-// Milestone is a row of player_milestones.
-type Milestone struct {
-	Seq       int64
-	WorldID   string
-	PlayerUID string
-	Kind      string // MilestoneHours or MilestoneBlocksPlaced
-	Threshold int64
-	At        time.Time
-}
-
-func (m Milestone) ProjectorCounter() int64 { return m.Seq }
-
-func (s *Store) MilestoneLog() Log[Milestone] {
-	return Log[Milestone]{pool: s.pool, query: `
-		SELECT l.seq, l.world_id, l.player_uid, l.kind, l.threshold, l.reached_at FROM player_milestones l`,
-		scan: func(r pgx.CollectableRow) (Milestone, error) {
-			var m Milestone
-			err := r.Scan(&m.Seq, &m.WorldID, &m.PlayerUID, &m.Kind, &m.Threshold, &m.At)
-			return m, err
-		}}
-}
-
-// TitleChange is a row of title_changes: an accolade changing hands at a checkpoint.
-type TitleChange struct {
-	Seq               int64
-	WorldID           string
-	Accolade          string
-	PlayerUID         string
-	PreviousPlayerUID string // empty for the title's first holder
-	At                time.Time
-	Value             float64
-}
-
-func (c TitleChange) ProjectorCounter() int64 { return c.Seq }
-
-func (s *Store) TitleChangeLog() Log[TitleChange] {
-	return Log[TitleChange]{pool: s.pool, query: `
-		SELECT l.seq, l.world_id, l.accolade, l.player_uid, coalesce(l.previous_player_uid, ''), l.checkpoint_at, l.value
-		FROM title_changes l`,
-		scan: func(r pgx.CollectableRow) (TitleChange, error) {
-			var c TitleChange
-			err := r.Scan(&c.Seq, &c.WorldID, &c.Accolade, &c.PlayerUID, &c.PreviousPlayerUID, &c.At, &c.Value)
-			return c, err
-		}}
-}
-
-// --- The title judge's log ----------------------------------------------------------------------
-
-// TitleHolders returns who holds each title in the world, by accolade key, as the log has it, and
-// the last checkpoint judged (nil if none has been).
-func (s *Store) TitleHolders(ctx context.Context, worldID string) (map[string]string, *time.Time, error) {
+// TitleJudging returns who held each title in the world at the last checkpoint judged, by
+// accolade key, and that checkpoint (nil if none has been).
+func (s *Store) TitleJudging(ctx context.Context, worldID string) (map[string]string, *time.Time, error) {
+	holders := map[string]string{}
 	var through *time.Time
-	err := s.pool.QueryRow(ctx, `SELECT judged_through FROM title_judging WHERE world_id = $1`, worldID).Scan(&through)
+	err := s.pool.QueryRow(ctx, `SELECT judged_through, holders FROM title_judging WHERE world_id = $1`, worldID).Scan(&through, &holders)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil, fmt.Errorf("title judging: %w", err)
-	}
-	rows, err := s.pool.Query(ctx, `
-		SELECT DISTINCT ON (accolade) accolade, player_uid FROM title_changes
-		WHERE world_id = $1 ORDER BY accolade, checkpoint_at DESC`, worldID)
-	if err != nil {
-		return nil, nil, fmt.Errorf("title holders: %w", err)
-	}
-	holders := map[string]string{}
-	var accolade, uid string
-	_, err = pgx.ForEachRow(rows, []any{&accolade, &uid}, func() error {
-		holders[accolade] = uid
-		return nil
-	})
-	if err != nil {
-		return nil, nil, fmt.Errorf("title holders: %w", err)
 	}
 	return holders, through, nil
 }
 
-// RecordTitleCheckpoint appends the titles that changed hands at checkpoint at, and records it as
-// judged, together, so a crash can't judge a checkpoint twice or skip one.
-func (s *Store) RecordTitleCheckpoint(ctx context.Context, worldID string, at time.Time, changes []TitleChange) error {
-	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		if len(changes) > 0 {
-			if err := lockLogs(ctx, tx); err != nil {
-				return err
-			}
-		}
-		for _, c := range changes {
-			if _, err := tx.Exec(ctx, `
-				INSERT INTO title_changes (world_id, accolade, player_uid, previous_player_uid, checkpoint_at, value)
-				VALUES ($1, $2, $3, $4, $5, $6)`,
-				worldID, c.Accolade, c.PlayerUID, nullIfEmpty(c.PreviousPlayerUID), at, c.Value); err != nil {
-				return fmt.Errorf("recording title change: %w", err)
-			}
-		}
+// RecordTitleCheckpoint appends a title-changed event for each title that changed hands at
+// checkpoint at, and records the checkpoint as judged with the holders after it, together, so a
+// crash can't judge a checkpoint twice or skip one.
+func (s *Store) RecordTitleCheckpoint(ctx context.Context, worldID string, at time.Time, holders map[string]string, changes []events.TitleChangedPayload) error {
+	return pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO title_judging (world_id, judged_through) VALUES ($1, $2)
-			ON CONFLICT (world_id) DO UPDATE SET judged_through = excluded.judged_through`, worldID, at); err != nil {
+			INSERT INTO title_judging (world_id, judged_through, holders) VALUES ($1, $2, $3)
+			ON CONFLICT (world_id) DO UPDATE SET judged_through = excluded.judged_through, holders = excluded.holders`,
+			worldID, at, holders); err != nil {
 			return fmt.Errorf("recording judged checkpoint: %w", err)
+		}
+		pending := make([]monotonic.PendingEvent, len(changes))
+		for i, c := range changes {
+			pending[i] = events.New(worldID, events.TitleChanged, c)
+		}
+		if _, err := s.events.AppendNextTx(ctx, tx, pending...); err != nil {
+			return fmt.Errorf("appending title changes: %w", err)
+		}
+		return nil
+	})
+}
+
+// PlaytimeReached returns each hours threshold a player in the world has reached that hasn't
+// been recorded yet, earliest first. Play time is counted in stored snapshot minutes, like
+// everywhere else on the site; a threshold is reached at the snapshot that completes it.
+func (s *Store) PlaytimeReached(ctx context.Context, worldID string, thresholds []int64) ([]events.PlaytimeReachedPayload, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT s.player_uid, th, s.captured_at
+		FROM (
+			SELECT player_uid, captured_at, row_number() OVER (PARTITION BY player_uid ORDER BY bucket) AS minute
+			FROM player_snapshots WHERE world_id = $1
+		) s
+		JOIN unnest($2::bigint[]) AS th ON s.minute = th * 60
+		WHERE NOT EXISTS (SELECT 1 FROM playtime_milestones m WHERE m.world_id = $1 AND m.player_uid = s.player_uid AND m.hours = th)
+		ORDER BY s.captured_at, s.player_uid, th`, worldID, thresholds)
+	if err != nil {
+		return nil, fmt.Errorf("playtime reached: %w", err)
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (events.PlaytimeReachedPayload, error) {
+		var p events.PlaytimeReachedPayload
+		err := r.Scan(&p.PlayerUID, &p.Hours, &p.At)
+		return p, err
+	})
+}
+
+// RecordPlaytime appends a playtime-reached event for each milestone not recorded yet, and
+// remembers it, together.
+func (s *Store) RecordPlaytime(ctx context.Context, worldID string, reached []events.PlaytimeReachedPayload) error {
+	return pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+		var pending []monotonic.PendingEvent
+		for _, r := range reached {
+			tag, err := tx.Exec(ctx, `
+				INSERT INTO playtime_milestones (world_id, player_uid, hours, reached_at) VALUES ($1, $2, $3, $4)
+				ON CONFLICT DO NOTHING`, worldID, r.PlayerUID, r.Hours, r.At)
+			if err != nil {
+				return fmt.Errorf("recording playtime milestone: %w", err)
+			}
+			if tag.RowsAffected() == 1 {
+				pending = append(pending, events.New(worldID, events.PlaytimeReached, r))
+			}
+		}
+		if _, err := s.events.AppendNextTx(ctx, tx, pending...); err != nil {
+			return fmt.Errorf("appending playtime milestones: %w", err)
 		}
 		return nil
 	})
@@ -325,6 +192,37 @@ func (c ChronicleTx) DeleteKinds(ctx context.Context, kinds []string) error {
 	return nil
 }
 
+// Has reports whether an entry with this key is stored.
+func (c ChronicleTx) Has(ctx context.Context, worldID, key string) (bool, error) {
+	var ok bool
+	err := c.tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM chronicle_entries WHERE world_id = $1 AND entry_key = $2)`, worldID, key).Scan(&ok)
+	if err != nil {
+		return false, fmt.Errorf("chronicle entry: %w", err)
+	}
+	return ok, nil
+}
+
+// AddBlocksPlaced adds n to the player's running total of blocks placed, and returns the total
+// before and after.
+func (c ChronicleTx) AddBlocksPlaced(ctx context.Context, worldID, playerUID string, n int64) (before, after int64, err error) {
+	err = c.tx.QueryRow(ctx, `
+		INSERT INTO chronicle_block_totals (world_id, player_uid, placed) VALUES ($1, $2, $3)
+		ON CONFLICT (world_id, player_uid) DO UPDATE SET placed = chronicle_block_totals.placed + excluded.placed
+		RETURNING placed`, worldID, playerUID, n).Scan(&after)
+	if err != nil {
+		return 0, 0, fmt.Errorf("counting blocks placed: %w", err)
+	}
+	return after - n, after, nil
+}
+
+// ClearBlockTotals forgets every running total: the milestones projector's truncate.
+func (c ChronicleTx) ClearBlockTotals(ctx context.Context) error {
+	if _, err := c.tx.Exec(ctx, `TRUNCATE chronicle_block_totals`); err != nil {
+		return fmt.Errorf("clearing block totals: %w", err)
+	}
+	return nil
+}
+
 // RivalryToldSince reports whether an entry of this kind and subject between these two players
 // (in either direction) was stored at or after since.
 func (c ChronicleTx) RivalryToldSince(ctx context.Context, worldID, kind, subject, a, b string, since time.Time) (bool, error) {
@@ -341,25 +239,25 @@ func (c ChronicleTx) RivalryToldSince(ctx context.Context, worldID, kind, subjec
 	return told, nil
 }
 
-// ChronicleProjectorVersion returns the logic version a chronicle projector's entries were built
-// with; ok is false if none is recorded.
-func (s *Store) ChronicleProjectorVersion(ctx context.Context, projector string) (version int, ok bool, err error) {
-	err = s.pool.QueryRow(ctx, `SELECT version FROM chronicle_projector_versions WHERE projector = $1`, projector).Scan(&version)
+// ProjectorVersion returns the logic version a projector's tables were built with; ok is false
+// if none is recorded.
+func (s *Store) ProjectorVersion(ctx context.Context, projector string) (version int, ok bool, err error) {
+	err = s.pool.QueryRow(ctx, `SELECT version FROM projector_versions WHERE projector = $1`, projector).Scan(&version)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, false, nil
 	}
 	if err != nil {
-		return 0, false, fmt.Errorf("chronicle projector version: %w", err)
+		return 0, false, fmt.Errorf("projector version: %w", err)
 	}
 	return version, true, nil
 }
 
-func (s *Store) SetChronicleProjectorVersion(ctx context.Context, projector string, version int) error {
+func (s *Store) SetProjectorVersion(ctx context.Context, projector string, version int) error {
 	_, err := s.pool.Exec(ctx, `
-		INSERT INTO chronicle_projector_versions (projector, version) VALUES ($1, $2)
+		INSERT INTO projector_versions (projector, version) VALUES ($1, $2)
 		ON CONFLICT (projector) DO UPDATE SET version = excluded.version`, projector, version)
 	if err != nil {
-		return fmt.Errorf("setting chronicle projector version: %w", err)
+		return fmt.Errorf("setting projector version: %w", err)
 	}
 	return nil
 }
