@@ -13,7 +13,7 @@ buildGoModule {
   };
 
   # Update when go.mod or go.sum changes: set lib.fakeHash, build, and copy the hash it reports.
-  vendorHash = "sha256-EG/CUhRCfbjj6CUuxMlTQJYxID8Ubblw9pnrtM2/aT0=";
+  vendorHash = "sha256-hSSp28dggIO1agAw21KOTyxmJvfE7LePhnBpiQV6LIc=";
 
   # Development tools, not part of the service.
   excludedPackages = [
