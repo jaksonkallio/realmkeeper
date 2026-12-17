@@ -98,7 +98,7 @@ func statsRunner(t *testing.T, st *Store) *projection.Runner {
 func postOnly(t *testing.T, st *Store, body string) (int, string) {
 	t.Helper()
 	e := echo.New()
-	h := ingest.NewHandler(st, nil, nil, nil, slog.New(slog.DiscardHandler))
+	h := ingest.NewHandler(st, nil, nil, slog.New(slog.DiscardHandler))
 	e.POST("/api/v1/events", h.PostEvents)
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/events", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")

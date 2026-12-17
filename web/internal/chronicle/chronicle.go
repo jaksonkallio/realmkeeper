@@ -70,9 +70,9 @@ type Mirror interface {
 // Judges decide what the game doesn't report, and append it to the world event log.
 type Judges struct{ j *judges }
 
-// NewJudges makes the judges. appended, if set, is told whenever they append events.
-func NewJudges(st JudgeStore, appended func(), log *slog.Logger) *Judges {
-	return &Judges{&judges{store: st, log: log, now: time.Now, appended: appended}}
+// NewJudges makes the judges.
+func NewJudges(st JudgeStore, log *slog.Logger) *Judges {
+	return &Judges{&judges{store: st, log: log, now: time.Now}}
 }
 
 // Run judges every minute until ctx ends. Errors are logged and retried.

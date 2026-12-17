@@ -47,8 +47,6 @@ type judges struct {
 	store JudgeStore
 	log   *slog.Logger
 	now   func() time.Time
-	// appended is told when a judge appended events.
-	appended func()
 }
 
 func (j *judges) run(ctx context.Context) {
@@ -115,9 +113,6 @@ func (j *judges) judgeTitles(ctx context.Context, worldID string) error {
 			return err
 		}
 		holders = after
-		if len(changes) > 0 && j.appended != nil {
-			j.appended()
-		}
 	}
 	return nil
 }
@@ -130,11 +125,5 @@ func (j *judges) judgePlaytime(ctx context.Context, worldID string) error {
 	if err != nil || len(reached) == 0 {
 		return err
 	}
-	if err := j.store.RecordPlaytime(ctx, worldID, reached); err != nil {
-		return err
-	}
-	if j.appended != nil {
-		j.appended()
-	}
-	return nil
+	return j.store.RecordPlaytime(ctx, worldID, reached)
 }

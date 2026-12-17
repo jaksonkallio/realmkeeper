@@ -131,7 +131,7 @@ func (te *testEvents) post(t *testing.T, st *store.Store) {
 	body := `{"schema_version":1,"server_id":"test","world_id":"` + world + `","mod_version":"0.1.0",` +
 		`"sent_at":"2026-12-10T12:00:00Z","events":[` + strings.Join(te.list, ",") + `]}`
 	e := echo.New()
-	e.POST("/events", ingest.NewHandler(st, nil, nil, nil, slog.New(slog.DiscardHandler)).PostEvents)
+	e.POST("/events", ingest.NewHandler(st, nil, nil, slog.New(slog.DiscardHandler)).PostEvents)
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/events", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")

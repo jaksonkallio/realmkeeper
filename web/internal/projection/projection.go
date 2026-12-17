@@ -17,7 +17,8 @@ import (
 	"github.com/jaksonkallio/monotonic/pkg/monotonic"
 )
 
-// PollEvery is how often each projector looks for new events when nothing has nudged it.
+// PollEvery is how long an idle projector waits before looking for new events again. While there
+// are events to project, it keeps going without waiting.
 const PollEvery = 2 * time.Second
 
 // Def describes one projector.
@@ -45,9 +46,6 @@ type Runner struct {
 	versions   VersionStore
 	log        *slog.Logger
 	projectors []*runner
-
-	mu     sync.Mutex
-	nudges []chan struct{}
 }
 
 type runner struct {
@@ -76,26 +74,9 @@ func (r *Runner) Run(ctx context.Context) {
 	}
 	var wg sync.WaitGroup
 	for _, p := range r.projectors {
-		nudge := make(chan struct{}, 1)
-		r.mu.Lock()
-		r.nudges = append(r.nudges, nudge)
-		r.mu.Unlock()
-		wg.Go(func() { r.drive(ctx, p, nudge) })
+		wg.Go(func() { r.drive(ctx, p) })
 	}
 	wg.Wait()
-}
-
-// Nudge tells every projector there are new events, so they catch up now rather than at their
-// next poll. It never blocks.
-func (r *Runner) Nudge() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for _, n := range r.nudges {
-		select {
-		case n <- struct{}{}:
-		default:
-		}
-	}
 }
 
 // RebuildChanged asks every projector whose logic version changed to rebuild its tables. The
@@ -142,7 +123,7 @@ func (r *Runner) Rebuild(ctx context.Context) error {
 	return r.CatchUp(ctx)
 }
 
-func (r *Runner) drive(ctx context.Context, p *runner, nudge <-chan struct{}) {
+func (r *Runner) drive(ctx context.Context, p *runner) {
 	t := time.NewTicker(PollEvery)
 	defer t.Stop()
 	for {
@@ -153,7 +134,6 @@ func (r *Runner) drive(ctx context.Context, p *runner, nudge <-chan struct{}) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-		case <-nudge:
 		}
 	}
 }

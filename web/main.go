@@ -140,8 +140,8 @@ func run() error {
 		return err
 	}
 	go projectors.Run(ctx)
-	go chronicle.NewJudges(st, projectors.Nudge, log).Run(ctx)
-	h := ingest.NewHandler(st, hub, trails, projectors, log)
+	go chronicle.NewJudges(st, log).Run(ctx)
+	h := ingest.NewHandler(st, hub, trails, log)
 	api.POST("/events", h.PostEvents, middleware.BodyLimit(maxBatchBytes))
 
 	// Times display in the server's local zone (override with TZ, e.g. TZ=America/Chicago).
