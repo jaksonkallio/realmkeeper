@@ -2,6 +2,7 @@ package chronicle
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -16,21 +17,23 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/labstack/echo/v5"
 
+	"github.com/jaksonkallio/realmkeeper/web/internal/events"
 	"github.com/jaksonkallio/realmkeeper/web/internal/ingest"
+	"github.com/jaksonkallio/realmkeeper/web/internal/projection"
 	"github.com/jaksonkallio/realmkeeper/web/internal/store"
 )
 
 func TestDeathEntry(t *testing.T) {
 	at := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
-	death := func(killerUID, killerCode, source, typ string) store.LoggedDeath {
-		return store.LoggedDeath{
-			EventID: "e1", At: at, PlayerUID: "alice",
+	death := func(killerUID, killerCode, source, typ string) events.PlayerDiedPayload {
+		return events.PlayerDiedPayload{
+			Occurrence: events.Occurrence{EventID: "e1", At: at}, PlayerUID: "alice",
 			KillerPlayerUID: killerUID, KillerEntityCode: killerCode, DamageSource: source, DamageType: typ,
 		}
 	}
 	tests := []struct {
 		name                         string
-		in                           store.LoggedDeath
+		in                           events.PlayerDiedPayload
 		kind, detail, subject, other string
 	}{
 		{"pvp", death("bob", "game:player", "Player", "PiercingAttack"), KindSlain, "", "", "bob"},
@@ -168,42 +171,52 @@ func chronicleOf(t *testing.T, st *store.Store) []entry {
 	return out
 }
 
-// newTestFeed makes a feed whose clock reads now, with every projector's version checked as Run
-// would on startup.
-func newTestFeed(t *testing.T, st *store.Store, mirror Mirror, now time.Time) *Feed {
+// testFeed is the Chronicle as main runs it: the stats and chronicle projectors, and the judges.
+type testFeed struct {
+	runner *projection.Runner
+	judges *judges
+}
+
+// newTestFeed makes a feed whose judges' clock reads now, with every projector's version checked
+// as on startup.
+func newTestFeed(t *testing.T, st *store.Store, mirror Mirror, now time.Time) *testFeed {
 	t.Helper()
-	f, err := NewFeed(st, nil, mirror, slog.New(slog.DiscardHandler))
+	log := slog.New(slog.DiscardHandler)
+	defs := append([]projection.Def{store.StatsProjector(nil)}, Projectors(nil, mirror)...)
+	r, err := projection.NewRunner(st.Events(), st.ProjectionStore(), st, log, defs...)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.now = func() time.Time { return now }
-	if err := f.rebuildChanged(context.Background()); err != nil {
+	if err := r.RebuildChanged(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	return f
+	return &testFeed{runner: r, judges: &judges{store: st, log: log, now: func() time.Time { return now }}}
 }
 
-// project does what Run does over time: judges every settled checkpoint, then projects every log.
-func (f *Feed) project(t *testing.T) {
+// project does what running does over time: projects the log, has the judges judge the stats
+// projected, and projects what they appended.
+func (f *testFeed) project(t *testing.T) {
 	t.Helper()
 	ctx := context.Background()
-	if err := f.judge.judgeWorld(ctx, world); err != nil {
+	if err := f.runner.CatchUp(ctx); err != nil {
 		t.Fatal(err)
 	}
-	for _, p := range f.projectors {
-		if err := f.catchUp(ctx, p); err != nil {
-			t.Fatal(err)
-		}
+	if err := f.judges.judgeTitles(ctx, world); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.judges.judgePlaytime(ctx, world); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.runner.CatchUp(ctx); err != nil {
+		t.Fatal(err)
 	}
 }
 
-// rebuild truncates every projector and projects its log again.
-func (f *Feed) rebuild(t *testing.T) {
+// rebuild truncates every projector and replays the log.
+func (f *testFeed) rebuild(t *testing.T) {
 	t.Helper()
-	for _, p := range f.projectors {
-		if err := p.requestTruncate(context.Background()); err != nil {
-			t.Fatal(err)
-		}
+	if err := f.runner.Rebuild(context.Background()); err != nil {
+		t.Fatal(err)
 	}
 	f.project(t)
 }
@@ -277,8 +290,8 @@ func TestProjectionTellsTheStoryAndRebuildsIdentically(t *testing.T) {
 		t.Errorf("deaths: got %+v, want %+v", deaths, wantDeaths)
 	}
 
-	// The log still holds the exchange the Chronicle left untold: holders come from the log.
-	holders, _, err := st.TitleHolders(context.Background(), world)
+	// The judge remembers the exchange the Chronicle left untold.
+	holders, _, err := st.TitleJudging(context.Background(), world)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,7 +306,7 @@ func TestProjectionTellsTheStoryAndRebuildsIdentically(t *testing.T) {
 		t.Errorf("second projection: %d entries, want %d", n, before)
 	}
 
-	// Every projector truncated and replayed from its log, by a fresh feed (as after a restart),
+	// Every projector truncated and replayed from the log, by a fresh feed (as after a restart),
 	// comes out the same.
 	newTestFeed(t, st, nil, at(120)).rebuild(t)
 	if rebuilt := chronicleOf(t, st); !reflect.DeepEqual(rebuilt, got) {
@@ -301,7 +314,7 @@ func TestProjectionTellsTheStoryAndRebuildsIdentically(t *testing.T) {
 	}
 }
 
-// The judge keeps no state in memory: after a restart, who held a title comes from the log.
+// The judge keeps no state in memory: after a restart, who held a title comes from what it stored.
 func TestJudgeResumesFromTheLogAfterRestart(t *testing.T) {
 	st := openTestStore(t)
 	base := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
@@ -431,7 +444,7 @@ func TestVersionChangeRebuildsOnlyThatProjector(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.SetChronicleProjectorVersion(ctx, "chronicle-deaths", 0); err != nil {
+	if err := st.SetProjectorVersion(ctx, "chronicle-deaths", 0); err != nil {
 		t.Fatal(err)
 	}
 	newTestFeed(t, st, nil, base).project(t)
@@ -448,5 +461,196 @@ func TestVersionChangeRebuildsOnlyThatProjector(t *testing.T) {
 	}
 	if len(got) != len(want)+1 {
 		t.Errorf("got %v, want %v plus arrived:stale", got, want)
+	}
+}
+
+// Milestones: blocks placed are totalled by the projector from the log, and told at the minute a
+// threshold was crossed; hours played are judged from snapshots and appended to the log.
+func TestMilestones(t *testing.T) {
+	saved := store.Milestones
+	store.Milestones = store.MilestoneThresholds{Hours: []int64{1}, BlocksPlaced: []int64{4, 10}}
+	t.Cleanup(func() { store.Milestones = saved })
+
+	st := openTestStore(t)
+	base := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+	at := func(m int) time.Time { return base.Add(time.Duration(m) * time.Minute) }
+
+	var ev testEvents
+	ev.place(at(0), "alice", 3)
+	ev.place(at(1), "alice", 3) // crosses 4 in the 10:01 minute
+	ev.post(t, st)
+	ev.place(at(5), "alice", 4) // reaches 10 exactly, in the next batch
+	for m := range 60 {         // an hour of snapshots: the hour completes at 10:59
+		ev.snapshot(at(m), "alice", `[]`)
+	}
+	ev.post(t, st)
+
+	f := newTestFeed(t, st, nil, at(120))
+	f.project(t)
+	records, err := st.ListChronicle(context.Background(), world, nil, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]time.Time{}
+	for _, r := range records {
+		if r.Kind == KindMilestone {
+			got[r.Key] = r.At.UTC()
+		}
+	}
+	want := map[string]time.Time{"placed:alice:4": at(1), "placed:alice:10": at(5), "hours:alice:1": at(59)}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("milestones: got %v, want %v", got, want)
+	}
+
+	// Judging again appends nothing more, and a rebuild tells the same milestones.
+	f.project(t)
+	f.rebuild(t)
+	n := 0
+	for _, e := range chronicleOf(t, st) {
+		if e.Kind == KindMilestone {
+			n++
+		}
+	}
+	if n != len(want) {
+		t.Errorf("after rejudging and rebuilding: %d milestones, want %d", n, len(want))
+	}
+}
+
+// Titles are judged from the stats projection, so not while it's behind the log: a checkpoint
+// judged against partial counts would never be judged again.
+func TestTitleJudgeWaitsForTheStatsProjection(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	base := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+	at := func(m int) time.Time { return base.Add(time.Duration(m) * time.Minute) }
+
+	var ev testEvents
+	ev.add("player_first_join", at(1), "alice", `{}`)
+	ev.snapshot(at(2), "alice", `[]`)
+	ev.place(at(3), "alice", 5)
+	ev.post(t, st)
+	f := newTestFeed(t, st, nil, at(15))
+
+	caughtUp := func() bool {
+		t.Helper()
+		ok, err := st.StatsCaughtUp(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+	judged := func() bool {
+		t.Helper()
+		_, through, err := st.TitleJudging(ctx, world)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return through != nil
+	}
+
+	if caughtUp() {
+		t.Fatal("stats count as caught up before the projector has run")
+	}
+	f.judges.judgeAll(ctx)
+	if judged() {
+		t.Fatal("titles were judged before the stats were projected")
+	}
+
+	if err := f.runner.CatchUp(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !caughtUp() {
+		t.Fatal("stats don't count as caught up after catching up")
+	}
+	ev.place(at(4), "alice", 1)
+	ev.post(t, st)
+	if caughtUp() {
+		t.Fatal("stats count as caught up with a batch not projected")
+	}
+	if err := f.runner.CatchUp(ctx); err != nil {
+		t.Fatal(err)
+	}
+	f.judges.judgeAll(ctx)
+	if !judged() {
+		t.Fatal("titles weren't judged once the stats caught up")
+	}
+}
+
+// Two instances judging the same world can't both record a checkpoint, so neither can append a
+// decision twice or wind the checkpoint back.
+func TestTitleCheckpointIsRecordedOnce(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	base := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+	cp1, cp2 := base.Add(10*time.Minute), base.Add(20*time.Minute)
+
+	var ev testEvents
+	ev.add("player_first_join", base, "alice", `{}`)
+	ev.post(t, st)
+	builder := []events.TitleChangedPayload{{Accolade: "builder", PlayerUID: "alice", At: cp1, Value: 5}}
+	slayer := []events.TitleChangedPayload{{Accolade: "slayer", PlayerUID: "alice", At: cp2, Value: 1}}
+
+	record := func(prev *time.Time, at time.Time, holders map[string]string, changes []events.TitleChangedPayload) error {
+		return st.RecordTitleCheckpoint(ctx, world, prev, at, holders, changes)
+	}
+	if err := record(nil, cp1, map[string]string{"builder": "alice"}, builder); err != nil {
+		t.Fatal(err)
+	}
+	if err := record(nil, cp1, map[string]string{"builder": "alice"}, builder); !errors.Is(err, store.ErrTitleJudgingMoved) {
+		t.Fatalf("recording the first checkpoint again: %v, want ErrTitleJudgingMoved", err)
+	}
+	if err := record(&cp1, cp2, map[string]string{"builder": "alice", "slayer": "alice"}, slayer); err != nil {
+		t.Fatal(err)
+	}
+	if err := record(&cp1, cp2, map[string]string{"builder": "alice", "slayer": "alice"}, slayer); !errors.Is(err, store.ErrTitleJudgingMoved) {
+		t.Fatalf("recording from a stale checkpoint: %v, want ErrTitleJudgingMoved", err)
+	}
+	if err := record(nil, cp1, map[string]string{}, nil); !errors.Is(err, store.ErrTitleJudgingMoved) {
+		t.Fatalf("winding the checkpoint back: %v, want ErrTitleJudgingMoved", err)
+	}
+
+	if _, through, err := st.TitleJudging(ctx, world); err != nil || through == nil || !through.Equal(cp2) {
+		t.Fatalf("judged through %v (%v), want %v", through, err, cp2)
+	}
+	if err := newTestFeed(t, st, nil, base).runner.CatchUp(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var claims []string
+	for _, e := range chronicleOf(t, st) {
+		if e.Kind == KindAccoladeClaimed {
+			claims = append(claims, e.Subject)
+		}
+	}
+	if want := []string{"builder", "slayer"}; !reflect.DeepEqual(claims, want) {
+		t.Errorf("claims chronicled: %v, want %v", claims, want)
+	}
+}
+
+// A player who reported nothing but snapshots (online since before the mod was installed) arrives
+// with the first event that names them, even when that's a judge's.
+func TestArrivalFromAJudgedEvent(t *testing.T) {
+	saved := store.Milestones
+	store.Milestones = store.MilestoneThresholds{Hours: []int64{1}}
+	t.Cleanup(func() { store.Milestones = saved })
+
+	st := openTestStore(t)
+	base := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+	at := func(m int) time.Time { return base.Add(time.Duration(m) * time.Minute) }
+
+	var ev testEvents
+	for m := range 60 {
+		ev.snapshot(at(m), "carol", `[]`)
+	}
+	ev.post(t, st)
+	newTestFeed(t, st, nil, at(120)).project(t)
+
+	got := map[string]bool{}
+	for _, e := range chronicleOf(t, st) {
+		got[e.Key] = true
+	}
+	for _, key := range []string{"world:begun", "arrived:carol", "hours:carol:1"} {
+		if !got[key] {
+			t.Errorf("no %s entry; chronicle: %v", key, chronicleOf(t, st))
+		}
 	}
 }

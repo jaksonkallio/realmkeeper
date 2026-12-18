@@ -24,7 +24,7 @@ type Result struct {
 	Skipped map[string]int `json:"skipped,omitempty"`
 }
 
-// Notifier is told which players' stats changed after a batch is stored, to drive live views.
+// Notifier is told which players' state changed after a batch is stored, to drive live views.
 // Implemented by live.Hub.
 type Notifier interface {
 	PlayersChanged(worldID string, playerUIDs []string)
@@ -82,7 +82,9 @@ func (h *Handler) PostEvents(c *echo.Context) error {
 	h.log.Debug("ingested batch", "server_id", b.ServerID, "world_id", b.WorldID,
 		"received", res.Received, "stored", res.Stored, "duplicates", res.Duplicates)
 
-	// Only after the commit, so anything a live view re-reads already includes this batch.
+	// Only after the commit, so anything a live view re-reads already includes this batch's
+	// state (snapshots, factions). Its events reach the stats once projected (at the projectors'
+	// next poll), and the stats projector tells the live views again then.
 	if h.trail != nil && res.Stored > 0 {
 		if points := trailPoints(b.Events); len(points) > 0 {
 			h.trail.RecordTrail(b.WorldID, points)

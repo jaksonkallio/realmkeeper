@@ -8,30 +8,31 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jaksonkallio/realmkeeper/web/internal/events"
 	"github.com/jaksonkallio/realmkeeper/web/internal/factions"
 )
 
-// Stats come in three shapes:
+// A batch becomes two things:
 //
-//   - Counters: high-volume things a player does constantly (breaking blocks, killing creatures).
-//     Only the count per minute survives, in player_action_counts.
-//   - Discrete events: rarer and important enough to keep every occurrence at full fidelity, one
-//     table per type (deaths, joins, ...).
-//   - Gauges: periodically sampled state (player_snapshot), kept as a full timeseries.
+//   - Events: what happened (joins, deaths, kills, blocks placed...), appended to the world's
+//     event log (see internal/events). Blocks change too often for an event each, so a batch's
+//     are counted per player per minute and block into one blocks-placed (or blocks-broken) event.
+//   - State: what is true now (who exists, sampled player state, faction membership, the realm's
+//     schedule), written to tables in the same transaction.
 //
-// The mapping from event type to shape lives in Build.
-
-// CounterBucket is the width of a counter bucket. It matches SnapshotBucket so counters and player
-// state line up on the same timeline. Rows exist only for minutes with activity, so this costs
-// little, and coarser views are a date_trunc away.
-const CounterBucket = time.Minute
+// The mapping from mod event type to these lives in Build.
 
 // SnapshotBucket is the resolution player_snapshots are stored at: the latest sample per player
 // per bucket is kept. The mod samples more often (every 5s by default) for live views; history
 // doesn't need that resolution.
 const SnapshotBucket = time.Minute
 
-// Counter actions. These are the values of player_action_counts.action.
+// BlockBucket is the resolution blocks are counted at, matching SnapshotBucket so counts and
+// player state line up on the same timeline.
+const BlockBucket = time.Minute
+
+// Counted actions: the values of player_action_counts.action, which the stats projection fills
+// from the event log.
 const (
 	ActionBlockBroken    = "block_broken"
 	ActionBlockPlaced    = "block_placed"
@@ -39,67 +40,24 @@ const (
 	ActionChatMessage    = "chat_message"
 )
 
-// CounterKey identifies one row of player_action_counts. Subject narrows the action (the block
-// or creature code) so leaderboards like "most wolves killed" are possible; summing over subject
-// gives the plain per-action count.
-type CounterKey struct {
-	PlayerUID string
-	Action    string
-	Subject   string
-	Bucket    time.Time
+// LogEvent is an event for the world's log: one of the events types and its payload.
+type LogEvent struct {
+	Type    string
+	Payload any
 }
 
-// Base holds the columns every discrete and gauge row shares.
-type Base struct {
+// Snapshot is a sampled player state, for player_snapshots.
+type Snapshot struct {
 	EventID       string
 	OccurredAt    time.Time
 	GameTotalDays *float64
 	Position      *Position
-}
-
-type Join struct {
-	Base
-	PlayerUID string
-	Role      string
-}
-
-type Leave struct {
-	Base
-	PlayerUID      string
-	Reason         string
-	SessionSeconds *float64
-}
-
-type Death struct {
-	Base
-	PlayerUID        string
-	DamageSource     string
-	DamageType       string
-	PvP              bool
-	KillerPlayerUID  string // empty unless killed by a player
-	KillerEntityCode string
-	SourceEntityCode string
-}
-
-type Respawn struct {
-	Base
-	PlayerUID string
-}
-
-type Lifecycle struct {
-	Base
-	Kind        string // "start" or "stop"
-	GameVersion string
-}
-
-type Snapshot struct {
-	Base
-	PlayerUID  string
-	Bucket     time.Time // OccurredAt truncated to SnapshotBucket
-	GameMode   string
-	Health     *float64
-	MaxHealth  *float64
-	Saturation *float64
+	PlayerUID     string
+	Bucket        time.Time // OccurredAt truncated to SnapshotBucket
+	GameMode      string
+	Health        *float64
+	MaxHealth     *float64
+	Saturation    *float64
 }
 
 // WorldInfo carries descriptive fields from server_start, used to fill in the worlds row.
@@ -168,21 +126,16 @@ type PlayerSeen struct {
 	Name      string
 	FirstSeen time.Time
 	LastSeen  time.Time
-	// FirstJoinedAt is set when the batch holds this player's player_first_join for the world.
-	FirstJoinedAt *time.Time
 }
 
 // Plan is everything one batch writes, already aggregated.
 type Plan struct {
-	World    *WorldInfo
-	Players  map[string]PlayerSeen // by player uid
-	Counters map[CounterKey]int64
+	// Events are what the batch says happened, for the world's log: its events in batch order,
+	// then each player's blocks.
+	Events []LogEvent
 
-	Joins     []Join
-	Leaves    []Leave
-	Deaths    []Death
-	Respawns  []Respawn
-	Lifecycle []Lifecycle
+	World   *WorldInfo
+	Players map[string]PlayerSeen // by player uid
 	// Snapshots holds at most one sample per player per SnapshotBucket: the latest in the batch.
 	Snapshots []Snapshot
 	snapIdx   map[snapshotKey]int
@@ -197,31 +150,41 @@ type Plan struct {
 	// Skipped counts events that were not stored: unknown types (likely a newer mod) or events
 	// missing data they need. Keyed by "type: reason".
 	Skipped map[string]int
+
+	blocks map[blockKey]*blockTally
 }
 
 // Build classifies events into a Plan. It never fails: an event it cannot use is counted in
 // Skipped and the rest are kept.
-func Build(events []Event) *Plan {
+func Build(evs []Event) *Plan {
 	p := &Plan{
-		Players:  map[string]PlayerSeen{},
-		Counters: map[CounterKey]int64{},
-		Skipped:  map[string]int{},
-		snapIdx:  map[snapshotKey]int{},
-		Groups:   map[string]GroupState{},
+		Players: map[string]PlayerSeen{},
+		Skipped: map[string]int{},
+		snapIdx: map[snapshotKey]int{},
+		Groups:  map[string]GroupState{},
+		blocks:  map[blockKey]*blockTally{},
 	}
-	for i := range events {
-		if err := p.add(&events[i]); err != nil {
-			p.Skipped[fmt.Sprintf("%s: %v", events[i].Type, err)]++
+	for i := range evs {
+		if err := p.add(&evs[i]); err != nil {
+			p.Skipped[fmt.Sprintf("%s: %v", evs[i].Type, err)]++
 		}
 	}
+	p.flushBlocks()
 	return p
 }
 
+func (p *Plan) log(typ string, payload any) {
+	p.Events = append(p.Events, LogEvent{Type: typ, Payload: payload})
+}
+
 func (p *Plan) add(e *Event) error {
-	base := Base{EventID: e.ID, OccurredAt: e.OccurredAt.UTC(), Position: e.Position}
+	occ := events.Occurrence{EventID: e.ID, At: e.OccurredAt.UTC()}
 	if e.GameTime != nil {
 		days := e.GameTime.TotalDays
-		base.GameTotalDays = &days
+		occ.GameTotalDays = &days
+	}
+	if e.Position != nil {
+		occ.Position = &events.Position{X: e.Position.X, Y: e.Position.Y, Z: e.Position.Z, Dimension: e.Position.Dimension}
 	}
 
 	// Server-level events have no player.
@@ -236,17 +199,20 @@ func (p *Plan) add(e *Event) error {
 			x, z := d.DefaultSpawn.X, d.DefaultSpawn.Z
 			p.World.SpawnX, p.World.SpawnZ = &x, &z
 		}
-		p.Lifecycle = append(p.Lifecycle, Lifecycle{Base: base, Kind: "start", GameVersion: d.GameVersion})
+		p.log(events.ServerStarted, events.ServerStartedPayload{
+			Occurrence: occ, GameVersion: d.GameVersion, WorldName: d.WorldName, Seed: d.Seed,
+			SpawnX: p.World.SpawnX, SpawnZ: p.World.SpawnZ,
+		})
 		return nil
 	case TypeServerStop:
-		p.Lifecycle = append(p.Lifecycle, Lifecycle{Base: base, Kind: "stop"})
+		p.log(events.ServerStopped, events.ServerStoppedPayload{Occurrence: occ})
 		return nil
 	case TypeRealmSchedule:
 		var d RealmScheduleData
 		if err := e.DecodeData(&d); err != nil {
 			return err
 		}
-		p.setRealm(base.OccurredAt, d)
+		p.setRealm(occ.At, d)
 		return nil
 	}
 
@@ -257,49 +223,45 @@ func (p *Plan) add(e *Event) error {
 		return fmt.Errorf("missing player")
 	}
 	uid := e.Player.UID
-	p.seePlayer(e.Player, base.OccurredAt)
 
+	// Decode before recording anything, so an event skipped for bad data leaves no trace.
 	switch e.Type {
 	case TypePlayerFirstJoin:
-		seen := p.Players[uid]
-		t := base.OccurredAt
-		seen.FirstJoinedAt = &t
-		p.Players[uid] = seen
+		p.log(events.PlayerFirstJoined, events.PlayerFirstJoinedPayload{Occurrence: occ, PlayerUID: uid})
 
 	case TypePlayerJoin:
 		var d PlayerJoinData
 		if err := e.DecodeData(&d); err != nil {
 			return err
 		}
-		p.Joins = append(p.Joins, Join{Base: base, PlayerUID: uid, Role: d.Role})
+		p.log(events.PlayerJoined, events.PlayerJoinedPayload{Occurrence: occ, PlayerUID: uid, Role: d.Role})
 
 	case TypePlayerLeave:
 		var d PlayerLeaveData
 		if err := e.DecodeData(&d); err != nil {
 			return err
 		}
-		p.Leaves = append(p.Leaves, Leave{Base: base, PlayerUID: uid, Reason: d.Reason, SessionSeconds: d.SessionSeconds})
+		p.log(events.PlayerLeft, events.PlayerLeftPayload{Occurrence: occ, PlayerUID: uid, Reason: d.Reason, SessionSeconds: d.SessionSeconds})
 
 	case TypePlayerRespawn:
-		p.Respawns = append(p.Respawns, Respawn{Base: base, PlayerUID: uid})
+		p.log(events.PlayerRespawned, events.PlayerRespawnedPayload{Occurrence: occ, PlayerUID: uid})
 
 	case TypePlayerDeath:
 		var d PlayerDeathData
 		if err := e.DecodeData(&d); err != nil {
 			return err
 		}
-		death := Death{
-			Base: base, PlayerUID: uid,
+		died := events.PlayerDiedPayload{
+			Occurrence: occ, PlayerUID: uid,
 			DamageSource: d.DamageSource, DamageType: d.DamageType, PvP: d.PvP,
 			KillerEntityCode: d.KillerEntityCode, SourceEntityCode: d.SourceEntityCode,
 		}
 		if d.KillerPlayer != nil && d.KillerPlayer.UID != "" {
-			death.KillerPlayerUID = d.KillerPlayer.UID
-			// The killer needs a players row for the foreign key, and was online at that moment,
-			// so this counts as a genuine sighting of them in this world.
-			p.seePlayer(d.KillerPlayer, base.OccurredAt)
+			died.KillerPlayerUID = d.KillerPlayer.UID
+			// The killer was online at that moment, so this counts as a genuine sighting of them.
+			p.seePlayer(d.KillerPlayer, occ.At)
 		}
-		p.Deaths = append(p.Deaths, death)
+		p.log(events.PlayerDied, died)
 
 	case TypePlayerSnapshot:
 		var d PlayerSnapshotData
@@ -307,11 +269,12 @@ func (p *Plan) add(e *Event) error {
 			return err
 		}
 		p.addSnapshot(Snapshot{
-			Base: base, PlayerUID: uid, Bucket: base.OccurredAt.Truncate(SnapshotBucket),
+			EventID: e.ID, OccurredAt: occ.At, GameTotalDays: occ.GameTotalDays, Position: e.Position,
+			PlayerUID: uid, Bucket: occ.At.Truncate(SnapshotBucket),
 			GameMode: d.GameMode, Health: d.Health, MaxHealth: d.MaxHealth, Saturation: d.Saturation,
 		})
 		if d.Groups != nil {
-			p.setGroups(uid, base.OccurredAt, *d.Groups)
+			p.setGroups(uid, occ.At, *d.Groups)
 		}
 
 	case TypeBlockBroken:
@@ -319,27 +282,94 @@ func (p *Plan) add(e *Event) error {
 		if err := e.DecodeData(&d); err != nil {
 			return err
 		}
-		p.count(uid, ActionBlockBroken, d.BlockCode, base.OccurredAt)
+		p.countBlock(uid, events.BlocksBroken, d.BlockCode, occ.At)
 
 	case TypeBlockPlaced:
 		var d BlockPlacedData
 		if err := e.DecodeData(&d); err != nil {
 			return err
 		}
-		p.count(uid, ActionBlockPlaced, d.BlockCode, base.OccurredAt)
+		p.countBlock(uid, events.BlocksPlaced, d.BlockCode, occ.At)
 
 	case TypeCreatureKilled:
 		var d CreatureKilledData
 		if err := e.DecodeData(&d); err != nil {
 			return err
 		}
-		p.count(uid, ActionCreatureKilled, d.EntityCode, base.OccurredAt)
+		p.log(events.CreatureKilled, events.CreatureKilledPayload{
+			Occurrence: occ, PlayerUID: uid, EntityCode: d.EntityCode,
+			DamageSource: d.DamageSource, DamageType: d.DamageType, SourceEntityCode: d.SourceEntityCode,
+		})
 
 	case TypeChatMessage:
-		// Message text (when the mod sends it) is deliberately not stored; only the count.
-		p.count(uid, ActionChatMessage, "", base.OccurredAt)
+		// Message text (when the mod sends it) is deliberately not kept.
+		var d ChatMessageData
+		if err := e.DecodeData(&d); err != nil {
+			return err
+		}
+		p.log(events.ChatMessageSent, events.ChatMessageSentPayload{Occurrence: occ, PlayerUID: uid, ChannelID: d.ChannelID, Length: d.Length})
 	}
+	p.seePlayer(e.Player, occ.At)
 	return nil
+}
+
+type blockKey struct {
+	PlayerUID string
+	Type      string // events.BlocksPlaced or events.BlocksBroken
+}
+
+type blockCountKey struct {
+	Minute time.Time
+	Code   string
+}
+
+type blockTally struct {
+	first  time.Time
+	counts map[blockCountKey]int64
+}
+
+func (p *Plan) countBlock(uid, typ, code string, at time.Time) {
+	k := blockKey{uid, typ}
+	t := p.blocks[k]
+	if t == nil {
+		t = &blockTally{first: at, counts: map[blockCountKey]int64{}}
+		p.blocks[k] = t
+	}
+	if at.Before(t.first) {
+		t.first = at
+	}
+	t.counts[blockCountKey{at.Truncate(BlockBucket), code}]++
+}
+
+// flushBlocks turns the batch's block tallies into events, one per player and type, in a stable
+// order.
+func (p *Plan) flushBlocks() {
+	keys := make([]blockKey, 0, len(p.blocks))
+	for k := range p.blocks {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].PlayerUID != keys[j].PlayerUID {
+			return keys[i].PlayerUID < keys[j].PlayerUID
+		}
+		return keys[i].Type > keys[j].Type // placed before broken
+	})
+	for _, k := range keys {
+		t := p.blocks[k]
+		payload := events.BlocksPayload{PlayerUID: k.PlayerUID, At: t.first}
+		for ck, n := range t.counts {
+			payload.Counts = append(payload.Counts, events.BlockCount{Minute: ck.Minute, Code: ck.Code, Count: n})
+		}
+		sort.Slice(payload.Counts, func(i, j int) bool {
+			a, b := payload.Counts[i], payload.Counts[j]
+			if !a.Minute.Equal(b.Minute) {
+				return a.Minute.Before(b.Minute)
+			}
+			return a.Code < b.Code
+		})
+		p.log(k.Type, payload)
+	}
+	p.blocks = nil
 }
 
 func isKnownPlayerType(t string) bool {
@@ -418,10 +448,6 @@ func (p *Plan) SortedGroupPlayerUIDs() []string {
 	return uids
 }
 
-func (p *Plan) count(uid, action, subject string, at time.Time) {
-	p.Counters[CounterKey{PlayerUID: uid, Action: action, Subject: subject, Bucket: at.Truncate(CounterBucket)}]++
-}
-
 // SortedPlayerUIDs returns player uids in a stable order. Concurrent batches upsert rows in the
 // same order so they can't deadlock on each other.
 func (p *Plan) SortedPlayerUIDs() []string {
@@ -431,28 +457,6 @@ func (p *Plan) SortedPlayerUIDs() []string {
 	}
 	sort.Strings(uids)
 	return uids
-}
-
-// SortedCounterKeys returns counter keys in a stable order, for the same reason.
-func (p *Plan) SortedCounterKeys() []CounterKey {
-	keys := make([]CounterKey, 0, len(p.Counters))
-	for k := range p.Counters {
-		keys = append(keys, k)
-	}
-	sort.Slice(keys, func(i, j int) bool {
-		a, b := keys[i], keys[j]
-		if a.PlayerUID != b.PlayerUID {
-			return a.PlayerUID < b.PlayerUID
-		}
-		if a.Action != b.Action {
-			return a.Action < b.Action
-		}
-		if a.Subject != b.Subject {
-			return a.Subject < b.Subject
-		}
-		return a.Bucket.Before(b.Bucket)
-	})
-	return keys
 }
 
 // Stored is how many events the plan writes somewhere (everything not skipped).

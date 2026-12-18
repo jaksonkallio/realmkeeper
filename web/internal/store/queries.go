@@ -280,7 +280,7 @@ func (s *Store) ListGroupMembers(ctx context.Context, worldID string) ([]GroupMe
 	rows, err := s.pool.Query(ctx, `
 		SELECT m.group_uid, g.name, m.player_uid, m.level,
 			coalesce(g.primary_color, ''), coalesce(g.secondary_color, ''), coalesce(g.crest, ''), coalesce(g.motto, ''),
-			h.first_seen_at
+			h.joined_at
 		FROM player_group_members m JOIN player_groups g USING (world_id, group_uid)
 		LEFT JOIN player_group_history h USING (world_id, group_uid, player_uid)
 		WHERE m.world_id = $1
@@ -358,7 +358,7 @@ func (s *Store) AccoladeMetricsAsOf(ctx context.Context, worldID string, q Metri
 			SELECT player_uid, count(*) AS deaths FROM player_deaths WHERE world_id = $1 AND ($6::timestamptz IS NULL OR occurred_at < $6) GROUP BY 1
 		),
 		factions AS (
-			SELECT player_uid, count(*) AS joined FROM player_group_history WHERE world_id = $1 AND ($6::timestamptz IS NULL OR first_seen_at < $6) GROUP BY 1
+			SELECT player_uid, count(*) AS joined FROM player_group_history WHERE world_id = $1 AND ($6::timestamptz IS NULL OR joined_at < $6) GROUP BY 1
 		),
 		pvp AS (
 			SELECT killer_player_uid AS player_uid, count(*) AS kills

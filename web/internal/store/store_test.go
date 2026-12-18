@@ -14,7 +14,9 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/labstack/echo/v5"
 
+	"github.com/jaksonkallio/realmkeeper/web/internal/events"
 	"github.com/jaksonkallio/realmkeeper/web/internal/ingest"
+	"github.com/jaksonkallio/realmkeeper/web/internal/projection"
 )
 
 // Integration tests run against a real Postgres when REALMKEEPER_TEST_DATABASE_URL is set, e.g.
@@ -62,8 +64,38 @@ func openTestStore(t *testing.T) *Store {
 	return st
 }
 
-// post sends a raw batch through the real HTTP handler, as the mod would.
+// post sends a raw batch through the real HTTP handler, as the mod would, then brings the stats
+// projection up to date.
 func post(t *testing.T, st *Store, body string) (int, string) {
+	t.Helper()
+	code, resp := postOnly(t, st, body)
+	project(t, st)
+	return code, resp
+}
+
+// project catches the stats projection up with the event log.
+func project(t *testing.T, st *Store) {
+	t.Helper()
+	if err := statsRunner(t, st).CatchUp(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func statsRunner(t *testing.T, st *Store) *projection.Runner {
+	t.Helper()
+	ctx := context.Background()
+	r, err := projection.NewRunner(st.Events(), st.ProjectionStore(), st, slog.New(slog.DiscardHandler), StatsProjector(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.RebuildChanged(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+// postOnly sends a raw batch through the real HTTP handler, as the mod would.
+func postOnly(t *testing.T, st *Store, body string) (int, string) {
 	t.Helper()
 	e := echo.New()
 	h := ingest.NewHandler(st, nil, nil, slog.New(slog.DiscardHandler))
@@ -102,6 +134,21 @@ func event(id, typ, at, player, data string) string {
 		parts = append(parts, player)
 	}
 	return "{" + strings.Join(append(parts, `"data":`+data), ",") + "}"
+}
+
+// eventTypes lists the world's events in log order.
+func eventTypes(t *testing.T, st *Store, worldID string) []string {
+	t.Helper()
+	rows, err := st.pool.Query(context.Background(),
+		`SELECT event_type FROM events WHERE aggregate_type = $1 AND aggregate_id = $2 ORDER BY counter`, events.Aggregate, worldID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
 }
 
 func TestIngestEndToEnd(t *testing.T) {
@@ -150,17 +197,23 @@ func TestIngestEndToEnd(t *testing.T) {
 	}
 
 	// Discrete: the PvP kill keeps full fidelity, killer included.
-	if got := scalar[string](t, st, "SELECT killer_player_uid FROM player_deaths WHERE world_id = $1 AND player_uid = 'bobUID' AND pvp", world); got != "+aliceUID" {
+	if got := scalar[string](t, st, "SELECT killer_player_uid FROM player_deaths WHERE world_id = $1 AND player_uid = 'bobUID'", world); got != "+aliceUID" {
 		t.Errorf("killer = %q", got)
 	}
 	if got := scalar[float64](t, st, "SELECT session_seconds FROM player_leaves WHERE event_id = 'e10'"); got != 75.1 {
 		t.Errorf("session_seconds = %v", got)
 	}
-	if got := scalar[bool](t, st, "SELECT first_joined_at IS NOT NULL FROM world_players WHERE world_id = $1 AND player_uid = '+aliceUID'", world); !got {
-		t.Error("first_joined_at not set from player_first_join")
+
+	// The event log: the batch's events on the world's aggregate, in batch order, then Alice's
+	// blocks counted into one event. The unknown event is skipped.
+	if got, want := eventTypes(t, st, world), []string{
+		events.ServerStarted, events.PlayerJoined, events.PlayerFirstJoined, events.CreatureKilled, events.PlayerJoined,
+		events.PlayerDied, events.PlayerLeft, events.BlocksBroken,
+	}; strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Errorf("event log:\n got %v\nwant %v", got, want)
 	}
-	if got := scalar[int](t, st, "SELECT count(*) FROM server_lifecycle_events WHERE kind = 'start'"); got != 1 {
-		t.Errorf("server starts = %d", got)
+	if got := scalar[string](t, st, `SELECT payload->>'player_uid' FROM events WHERE event_type = $1`, events.PlayerFirstJoined); got != "+aliceUID" {
+		t.Errorf("first join player = %q", got)
 	}
 
 	// Gauges.
@@ -172,6 +225,9 @@ func TestIngestEndToEnd(t *testing.T) {
 	code, body = post(t, st, first)
 	if code != http.StatusOK || !strings.Contains(body, `"duplicates":11`) || !strings.Contains(body, `"stored":0`) {
 		t.Fatalf("replay: %d %s", code, body)
+	}
+	if got := len(eventTypes(t, st, world)); got != 8 {
+		t.Errorf("after replay the log has %d events, want 8", got)
 	}
 	if got := scalar[int64](t, st, `SELECT sum(count) FROM player_action_counts WHERE action = 'block_broken'`); got != 2 {
 		t.Errorf("after replay block_broken total = %d, want 2", got)
@@ -386,6 +442,26 @@ func TestGroupMembershipMirrorsLatestSnapshot(t *testing.T) {
 	if got, want := members(), "The Iron Pact:bobUID:member"; got != want {
 		t.Fatalf("after leaving all groups:\n got %s\nwant %s", got, want)
 	}
+
+	// Each change of membership is in the log, once, dated to the snapshot that showed it.
+	rows, err := st.pool.Query(ctx, `
+		SELECT event_type || ' ' || (payload->>'player_uid') || ' ' || (payload->>'group_uid') || ' ' || to_char((payload->>'at')::timestamptz AT TIME ZONE 'UTC', 'HH24:MI')
+		FROM events WHERE aggregate_id = $1 AND event_type IN ($2, $3) ORDER BY counter`, world, events.FactionJoined, events.FactionLeft)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"faction-joined +aliceUID 1 03:00", "faction-joined +aliceUID 2 03:00", "faction-joined bobUID 1 03:00",
+		"faction-left +aliceUID 1 03:01",
+		"faction-left +aliceUID 2 03:03",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("faction events:\n got %v\nwant %v", got, want)
+	}
 }
 
 func TestFactionHeraldry(t *testing.T) {
@@ -540,7 +616,7 @@ func TestAccoladeMetricsNewer(t *testing.T) {
 	if m.HighestY == nil || *m.HighestY != 205 || m.MessagesSent != 2 || m.Deaths != 1 {
 		t.Errorf("highest=%v messages=%d deaths=%d", m.HighestY, m.MessagesSent, m.Deaths)
 	}
-	// The current membership carries when it began (first seen in the 07:01 snapshot), for the
+	// The current membership carries when it began (first in the 07:01 snapshot), for the
 	// map's longest-membership tie-break.
 	if ms, err := st.ListGroupMembers(ctx, world); err != nil || len(ms) != 1 || ms[0].JoinedAt == nil ||
 		!ms[0].JoinedAt.Equal(time.Date(2026, 12, 10, 7, 1, 5, 0, time.UTC)) {
@@ -621,5 +697,46 @@ func TestRealmSchedule(t *testing.T) {
 	}
 	if w, _ := st.GetWorld(ctx, world); w.DisplayName() != "December 2026" {
 		t.Errorf("stale report renamed the realm: %q", w.DisplayName())
+	}
+}
+
+// TestStatsRebuildFromTheLog checks the stats tables are a pure projection of the event log:
+// truncated and replayed, they come out the same.
+func TestStatsRebuildFromTheLog(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	const world = "world-rebuild"
+	if code, resp := post(t, st, batch(world,
+		event("a1", "player_join", "2026-12-10T08:00:00Z", alice, `{"role":"suplayer"}`),
+		event("a2", "block_placed", "2026-12-10T08:00:10Z", alice, `{"block_code":"game:planks-oak-ud"}`),
+		event("a3", "block_placed", "2026-12-10T08:01:10Z", alice, `{"block_code":"game:planks-oak-ud"}`),
+		event("a4", "creature_killed", "2026-12-10T08:01:20Z", alice, `{"entity_code":"game:wolf-male"}`),
+		event("a5", "player_death", "2026-12-10T08:02:00Z", bob, `{"damage_source":"Player","killer_player":{"uid":"+aliceUID","name":"Alice"}}`),
+		event("a6", "player_snapshot", "2026-12-10T08:02:05Z", alice, `{"health":15,"groups":[{"uid":7,"name":"Pact","level":"owner"}]}`),
+		event("a7", "player_leave", "2026-12-10T08:03:00Z", alice, `{"session_seconds":180}`),
+	)); code != http.StatusOK {
+		t.Fatalf("post: %d %s", code, resp)
+	}
+
+	dump := func() string {
+		t.Helper()
+		var out []string
+		for _, table := range StatsTables {
+			out = append(out, table+": "+scalar[string](t, st, `SELECT coalesce(string_agg(r::text, ' | ' ORDER BY r::text), '') FROM `+table+` r`))
+		}
+		return strings.Join(out, "\n")
+	}
+	before := dump()
+	for _, table := range StatsTables {
+		if scalar[int](t, st, `SELECT count(*) FROM `+table) == 0 {
+			t.Errorf("%s is empty: the test should cover every stats table", table)
+		}
+	}
+
+	if err := statsRunner(t, st).Rebuild(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if after := dump(); after != before {
+		t.Errorf("rebuilt stats differ:\nbefore\n%s\nafter\n%s", before, after)
 	}
 }
