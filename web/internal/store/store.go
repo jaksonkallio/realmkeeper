@@ -36,9 +36,9 @@ func (s *Store) Close() { s.pool.Close() }
 
 func (s *Store) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
 
-// ProjectorBackend keeps Monotonic projectors' cursors (projector_state) in this database, and
+// ProjectionStore keeps Monotonic projectors' cursors (projector_state) in this database, and
 // runs each projector batch in a transaction on it.
-func (s *Store) ProjectorBackend() *mpg.ProjectorBackend { return mpg.NewProjectorBackend(s.pool) }
+func (s *Store) ProjectionStore() *mpg.ProjectionStore { return mpg.NewProjectionStore(s.pool) }
 
 // Ingest writes one batch atomically. Events whose id was already ingested are ignored, which
 // makes a retried batch (the mod delivers at least once) a no-op instead of a double count.

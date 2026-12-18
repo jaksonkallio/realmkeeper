@@ -18,7 +18,7 @@ import (
 // that projector's entries are then rebuilt on startup.
 
 func newProjectors(st *store.Store) ([]projector, error) {
-	b := st.ProjectorBackend()
+	b := st.ProjectionStore()
 	var errs []error
 	check := func(p projector, err error) projector {
 		errs = append(errs, err)
@@ -139,14 +139,14 @@ type projectFunc[E any] func(ctx context.Context, tx store.ChronicleTx, event E)
 
 // logProjector is a Monotonic projector from one log into chronicle_entries.
 type logProjector[E monotonic.Counted] struct {
-	sp *monotonic.StreamProjector[pgx.Tx, E]
+	sp *monotonic.LogProjector[pgx.Tx, E]
 	v  int
 	// pending collects what the running Update has added; it's only real once Update commits.
 	pending []added
 }
 
-func newLogProjector[E monotonic.Counted](backend monotonic.ProjectorBackend[pgx.Tx], name string, version int, kinds []string,
-	log monotonic.EventLogReader[E], project projectFunc[E]) (*logProjector[E], error) {
+func newLogProjector[E monotonic.Counted](projections monotonic.ProjectionStore[pgx.Tx], name string, version int, kinds []string,
+	log monotonic.EventLogReader[pgx.Tx, E], project projectFunc[E]) (*logProjector[E], error) {
 	p := &logProjector[E]{v: version}
 	router := monotonic.NewFuncRouter(func(ctx context.Context, tx pgx.Tx, event E) error {
 		w := store.NewChronicleTx(tx)
@@ -165,7 +165,7 @@ func newLogProjector[E monotonic.Counted](backend monotonic.ProjectorBackend[pgx
 	}).OnTruncate(func(ctx context.Context, tx pgx.Tx) error {
 		return store.NewChronicleTx(tx).DeleteKinds(ctx, kinds)
 	})
-	sp, err := monotonic.NewStreamProjector(name, log, router, backend, 0)
+	sp, err := monotonic.NewLogProjector(name, log, router, projections, 0)
 	p.sp = sp
 	return p, err
 }

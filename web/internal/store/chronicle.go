@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // The Chronicle's storage. Ingest (and the title judge) append facts to append-only logs; the
@@ -51,17 +50,19 @@ var Milestones = MilestoneThresholds{
 
 // --- The logs ---------------------------------------------------------------------------------
 
-// Log reads one append-only log in seq order. It implements monotonic.EventLogReader[E].
+// Log reads one append-only log in seq order. It implements monotonic.EventLogReader[pgx.Tx, E].
 type Log[E any] struct {
-	pool *pgxpool.Pool
 	// query selects the log's rows from an alias with a seq column; Log adds the WHERE and ORDER.
 	query string
 	scan  func(pgx.CollectableRow) (E, error)
 }
 
 // LoadEvents returns up to limit rows after seq afterCounter, oldest first. A limit of 0 is none.
-func (l Log[E]) LoadEvents(ctx context.Context, afterCounter int64, limit int) ([]E, error) {
-	rows, err := l.pool.Query(ctx, l.query+` WHERE l.seq > $1 ORDER BY l.seq LIMIT nullif($2, 0)`, afterCounter, limit)
+// It reads through the projector's own transaction: reading on the pool instead would hold one
+// connection while waiting for another, which deadlocks once as many projectors are updating as
+// the pool has connections.
+func (l Log[E]) LoadEvents(ctx context.Context, tx pgx.Tx, afterCounter int64, limit int) ([]E, error) {
+	rows, err := tx.Query(ctx, l.query+` WHERE l.seq > $1 ORDER BY l.seq LIMIT nullif($2, 0)`, afterCounter, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -84,7 +85,7 @@ type LoggedDeath struct {
 func (d LoggedDeath) ProjectorCounter() int64 { return d.Seq }
 
 func (s *Store) DeathLog() Log[LoggedDeath] {
-	return Log[LoggedDeath]{pool: s.pool, query: `
+	return Log[LoggedDeath]{query: `
 		SELECT l.seq, l.world_id, l.event_id, l.occurred_at, l.player_uid, coalesce(l.killer_player_uid, ''),
 			coalesce(l.killer_entity_code, ''), coalesce(l.damage_source, ''), coalesce(l.damage_type, '')
 		FROM player_deaths l`,
@@ -112,7 +113,7 @@ type Arrival struct {
 func (a Arrival) ProjectorCounter() int64 { return a.Seq }
 
 func (s *Store) ArrivalLog() Log[Arrival] {
-	return Log[Arrival]{pool: s.pool, query: `
+	return Log[Arrival]{query: `
 		SELECT l.seq, l.world_id, l.player_uid, l.arrived_at,
 			NOT EXISTS (SELECT 1 FROM player_arrivals e WHERE e.world_id = l.world_id AND e.seq < l.seq),
 			least(w.first_seen_at, l.arrived_at)
@@ -138,7 +139,7 @@ type FactionJoin struct {
 func (j FactionJoin) ProjectorCounter() int64 { return j.Seq }
 
 func (s *Store) FactionJoinLog() Log[FactionJoin] {
-	return Log[FactionJoin]{pool: s.pool, query: `
+	return Log[FactionJoin]{query: `
 		SELECT l.seq, l.world_id, l.group_uid, l.player_uid, l.first_seen_at,
 			NOT EXISTS (SELECT 1 FROM player_group_history e WHERE e.world_id = l.world_id AND e.group_uid = l.group_uid AND e.seq < l.seq)
 		FROM player_group_history l`,
@@ -162,7 +163,7 @@ type Milestone struct {
 func (m Milestone) ProjectorCounter() int64 { return m.Seq }
 
 func (s *Store) MilestoneLog() Log[Milestone] {
-	return Log[Milestone]{pool: s.pool, query: `
+	return Log[Milestone]{query: `
 		SELECT l.seq, l.world_id, l.player_uid, l.kind, l.threshold, l.reached_at FROM player_milestones l`,
 		scan: func(r pgx.CollectableRow) (Milestone, error) {
 			var m Milestone
@@ -185,7 +186,7 @@ type TitleChange struct {
 func (c TitleChange) ProjectorCounter() int64 { return c.Seq }
 
 func (s *Store) TitleChangeLog() Log[TitleChange] {
-	return Log[TitleChange]{pool: s.pool, query: `
+	return Log[TitleChange]{query: `
 		SELECT l.seq, l.world_id, l.accolade, l.player_uid, coalesce(l.previous_player_uid, ''), l.checkpoint_at, l.value
 		FROM title_changes l`,
 		scan: func(r pgx.CollectableRow) (TitleChange, error) {

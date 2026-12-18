@@ -47,7 +47,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 		return fmt.Errorf("applying migrations: %w", err)
 	}
 	// Monotonic owns the projector_state table its projectors keep their cursors in.
-	if err := s.ProjectorBackend().Migrate(ctx); err != nil {
+	if err := s.ProjectionStore().Migrate(ctx); err != nil {
 		return fmt.Errorf("applying monotonic migrations: %w", err)
 	}
 	return nil
