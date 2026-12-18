@@ -43,12 +43,12 @@ public sealed class FactionCommands
             .EndSubCommand()
             .BeginSubCommand("colors")
                 .WithAlias("colours")
-                .WithDescription("Set your faction's colours: /faction colors <primary> <secondary>, or /faction colors reset")
+                .WithDescription("Set your faction's colours: /faction colors &lt;primary&gt; &lt;secondary&gt;, or /faction colors reset")
                 .WithArgs(p.Word("primary"), p.OptionalWord("secondary"))
                 .HandleWith(SetColors)
             .EndSubCommand()
             .BeginSubCommand("crest")
-                .WithDescription("Set your faction's crest: /faction crest <name>, or /faction crest none")
+                .WithDescription("Set your faction's crest: /faction crest &lt;name&gt;, or /faction crest none")
                 .WithArgs(p.Word("crest"))
                 .HandleWith(SetCrest)
             .EndSubCommand()
@@ -84,7 +84,7 @@ public sealed class FactionCommands
         if (!_heraldry.TryGetColor(primary, out var p) || !_heraldry.TryGetColor(secondary, out var s2))
         {
             var bad = _heraldry.TryGetColor(primary, out _) ? secondary : primary;
-            return TextCommandResult.Error($"\"{bad}\" isn't one of the colours. See /faction palette.");
+            return TextCommandResult.Error($"\"{Vtml(bad)}\" isn't one of the colours. See /faction palette.");
         }
         _styles.Update(faction.GroupUid, s => { s.Primary = p.Name; s.Secondary = s2.Name; });
         return TextCommandResult.Success($"{Name(faction)} now flies {Swatch(p)} and {Swatch(s2)}.");
@@ -101,7 +101,7 @@ public sealed class FactionCommands
         }
         if (!_heraldry.TryGetCrest(name, out var crest))
         {
-            return TextCommandResult.Error($"\"{name}\" isn't one of the crests. See /faction crests.");
+            return TextCommandResult.Error($"\"{Vtml(name)}\" isn't one of the crests. See /faction crests.");
         }
         _styles.Update(faction.GroupUid, s => s.Crest = crest.Name);
         return TextCommandResult.Success($"{Name(faction)} now bears the {crest.Label.ToLowerInvariant()}.");

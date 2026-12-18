@@ -4,7 +4,7 @@
   "name": "Realmkeeper",
   "authors": ["Jakson Kallio"],
   "description": "Run your Vintage Story server as a realm: a live website of adventurers, factions, titles and the realm's Chronicle, with scheduled play sessions and exile for those who die.",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "side": "Server",
   "requiredOnClient": false,
   "dependencies": {
