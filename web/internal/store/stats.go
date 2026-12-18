@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -17,6 +18,9 @@ import (
 // from, apart from state (snapshots, factions) that ingest keeps itself.
 var StatsTables = []string{"player_action_counts", "player_joins", "player_leaves", "player_deaths", "player_group_history"}
 
+// StatsName is the stats projector's name, under which Monotonic keeps its cursor.
+const StatsName = "stats"
+
 // StatsVersion is the stats projector's logic version: bump it whenever a change would derive
 // different rows from the same events, and the stats tables are rebuilt on startup.
 const StatsVersion = 1
@@ -28,7 +32,7 @@ func StatsProjector(changed func(worldID string, playerUIDs []string)) projectio
 	var touched []key
 	seen := map[key]bool{}
 	return projection.Def{
-		Name: "stats", Version: StatsVersion,
+		Name: StatsName, Version: StatsVersion,
 		Dispatch: StatsDispatch(func(worldID, playerUID string) {
 			k := key{worldID, playerUID}
 			if !seen[k] {
@@ -163,6 +167,28 @@ func StatsDispatch(touched func(worldID, playerUID string)) *monotonic.Dispatch[
 		return err
 	})
 	return d
+}
+
+// StatsCaughtUp reports whether the stats projection has projected every event logged so far
+// that it reads, with no rebuild pending. It's false until the projector first runs.
+func (s *Store) StatsCaughtUp(ctx context.Context) (bool, error) {
+	var types []string
+	for _, f := range StatsDispatch(func(string, string) {}).EventFilters() {
+		types = append(types, f.EventType)
+	}
+	var caughtUp bool
+	err := s.pool.QueryRow(ctx, `
+		SELECT NOT p.truncate_requested AND NOT EXISTS (
+			SELECT 1 FROM events e
+			WHERE e.global_counter > p.global_counter AND e.aggregate_type = $2 AND e.event_type = ANY($3))
+		FROM projector_state p WHERE p.projector_name = $1`, StatsName, events.Aggregate, types).Scan(&caughtUp)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("stats caught up: %w", err)
+	}
+	return caughtUp, nil
 }
 
 func addCount(ctx context.Context, tx pgx.Tx, worldID, playerUID, action, subject string, at time.Time, n int64) error {

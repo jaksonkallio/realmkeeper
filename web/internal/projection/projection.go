@@ -66,12 +66,9 @@ func NewRunner(log monotonic.GlobalLog, projections monotonic.ProjectionStore[pg
 	return r, nil
 }
 
-// Run rebuilds any projector whose version changed, then keeps every projector caught up until
-// ctx ends. Errors are logged and retried: a projector can always catch up from the log.
+// Run keeps every projector caught up until ctx ends. Errors are logged and retried: a projector
+// can always catch up from the log. Call RebuildChanged first.
 func (r *Runner) Run(ctx context.Context) {
-	if err := r.RebuildChanged(ctx); err != nil {
-		r.log.Error("projection: checking projector versions", "err", err)
-	}
 	var wg sync.WaitGroup
 	for _, p := range r.projectors {
 		wg.Go(func() { r.drive(ctx, p) })
@@ -80,7 +77,8 @@ func (r *Runner) Run(ctx context.Context) {
 }
 
 // RebuildChanged asks every projector whose logic version changed to rebuild its tables. The
-// truncate happens on the projector's next update.
+// truncate happens on the projector's next update. Call it on startup, before anything that
+// reads the projections starts: until then, a stale projection looks caught up.
 func (r *Runner) RebuildChanged(ctx context.Context) error {
 	for _, p := range r.projectors {
 		v, ok, err := r.versions.ProjectorVersion(ctx, p.def.Name)

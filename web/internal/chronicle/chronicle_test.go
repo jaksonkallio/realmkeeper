@@ -2,6 +2,7 @@ package chronicle
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -512,5 +513,144 @@ func TestMilestones(t *testing.T) {
 	}
 	if n != len(want) {
 		t.Errorf("after rejudging and rebuilding: %d milestones, want %d", n, len(want))
+	}
+}
+
+// Titles are judged from the stats projection, so not while it's behind the log: a checkpoint
+// judged against partial counts would never be judged again.
+func TestTitleJudgeWaitsForTheStatsProjection(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	base := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+	at := func(m int) time.Time { return base.Add(time.Duration(m) * time.Minute) }
+
+	var ev testEvents
+	ev.add("player_first_join", at(1), "alice", `{}`)
+	ev.snapshot(at(2), "alice", `[]`)
+	ev.place(at(3), "alice", 5)
+	ev.post(t, st)
+	f := newTestFeed(t, st, nil, at(15))
+
+	caughtUp := func() bool {
+		t.Helper()
+		ok, err := st.StatsCaughtUp(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+	judged := func() bool {
+		t.Helper()
+		_, through, err := st.TitleJudging(ctx, world)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return through != nil
+	}
+
+	if caughtUp() {
+		t.Fatal("stats count as caught up before the projector has run")
+	}
+	f.judges.judgeAll(ctx)
+	if judged() {
+		t.Fatal("titles were judged before the stats were projected")
+	}
+
+	if err := f.runner.CatchUp(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !caughtUp() {
+		t.Fatal("stats don't count as caught up after catching up")
+	}
+	ev.place(at(4), "alice", 1)
+	ev.post(t, st)
+	if caughtUp() {
+		t.Fatal("stats count as caught up with a batch not projected")
+	}
+	if err := f.runner.CatchUp(ctx); err != nil {
+		t.Fatal(err)
+	}
+	f.judges.judgeAll(ctx)
+	if !judged() {
+		t.Fatal("titles weren't judged once the stats caught up")
+	}
+}
+
+// Two instances judging the same world can't both record a checkpoint, so neither can append a
+// decision twice or wind the checkpoint back.
+func TestTitleCheckpointIsRecordedOnce(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	base := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+	cp1, cp2 := base.Add(10*time.Minute), base.Add(20*time.Minute)
+
+	var ev testEvents
+	ev.add("player_first_join", base, "alice", `{}`)
+	ev.post(t, st)
+	builder := []events.TitleChangedPayload{{Accolade: "builder", PlayerUID: "alice", At: cp1, Value: 5}}
+	slayer := []events.TitleChangedPayload{{Accolade: "slayer", PlayerUID: "alice", At: cp2, Value: 1}}
+
+	record := func(prev *time.Time, at time.Time, holders map[string]string, changes []events.TitleChangedPayload) error {
+		return st.RecordTitleCheckpoint(ctx, world, prev, at, holders, changes)
+	}
+	if err := record(nil, cp1, map[string]string{"builder": "alice"}, builder); err != nil {
+		t.Fatal(err)
+	}
+	if err := record(nil, cp1, map[string]string{"builder": "alice"}, builder); !errors.Is(err, store.ErrTitleJudgingMoved) {
+		t.Fatalf("recording the first checkpoint again: %v, want ErrTitleJudgingMoved", err)
+	}
+	if err := record(&cp1, cp2, map[string]string{"builder": "alice", "slayer": "alice"}, slayer); err != nil {
+		t.Fatal(err)
+	}
+	if err := record(&cp1, cp2, map[string]string{"builder": "alice", "slayer": "alice"}, slayer); !errors.Is(err, store.ErrTitleJudgingMoved) {
+		t.Fatalf("recording from a stale checkpoint: %v, want ErrTitleJudgingMoved", err)
+	}
+	if err := record(nil, cp1, map[string]string{}, nil); !errors.Is(err, store.ErrTitleJudgingMoved) {
+		t.Fatalf("winding the checkpoint back: %v, want ErrTitleJudgingMoved", err)
+	}
+
+	if _, through, err := st.TitleJudging(ctx, world); err != nil || through == nil || !through.Equal(cp2) {
+		t.Fatalf("judged through %v (%v), want %v", through, err, cp2)
+	}
+	if err := newTestFeed(t, st, nil, base).runner.CatchUp(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var claims []string
+	for _, e := range chronicleOf(t, st) {
+		if e.Kind == KindAccoladeClaimed {
+			claims = append(claims, e.Subject)
+		}
+	}
+	if want := []string{"builder", "slayer"}; !reflect.DeepEqual(claims, want) {
+		t.Errorf("claims chronicled: %v, want %v", claims, want)
+	}
+}
+
+// A player who reported nothing but snapshots (online since before the mod was installed) arrives
+// with the first event that names them, even when that's a judge's.
+func TestArrivalFromAJudgedEvent(t *testing.T) {
+	saved := store.Milestones
+	store.Milestones = store.MilestoneThresholds{Hours: []int64{1}}
+	t.Cleanup(func() { store.Milestones = saved })
+
+	st := openTestStore(t)
+	base := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+	at := func(m int) time.Time { return base.Add(time.Duration(m) * time.Minute) }
+
+	var ev testEvents
+	for m := range 60 {
+		ev.snapshot(at(m), "carol", `[]`)
+	}
+	ev.post(t, st)
+	newTestFeed(t, st, nil, at(120)).project(t)
+
+	got := map[string]bool{}
+	for _, e := range chronicleOf(t, st) {
+		got[e.Key] = true
+	}
+	for _, key := range []string{"world:begun", "arrived:carol", "hours:carol:1"} {
+		if !got[key] {
+			t.Errorf("no %s entry; chronicle: %v", key, chronicleOf(t, st))
+		}
 	}
 }

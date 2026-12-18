@@ -139,6 +139,9 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	if err := projectors.RebuildChanged(ctx); err != nil {
+		return err
+	}
 	go projectors.Run(ctx)
 	go chronicle.NewJudges(st, log).Run(ctx)
 	h := ingest.NewHandler(st, hub, trails, log)

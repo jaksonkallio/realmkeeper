@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jaksonkallio/monotonic/pkg/monotonic"
 
 	"github.com/jaksonkallio/realmkeeper/web/internal/events"
@@ -48,16 +49,37 @@ func (s *Store) TitleJudging(ctx context.Context, worldID string) (map[string]st
 	return holders, through, nil
 }
 
+// ErrTitleJudgingMoved is returned by RecordTitleCheckpoint when the world's last judged
+// checkpoint is no longer the one the judge read: another instance judged it first.
+var ErrTitleJudgingMoved = errors.New("title judging moved on")
+
 // RecordTitleCheckpoint appends a title-changed event for each title that changed hands at
 // checkpoint at, and records the checkpoint as judged with the holders after it, together, so a
 // crash can't judge a checkpoint twice or skip one.
-func (s *Store) RecordTitleCheckpoint(ctx context.Context, worldID string, at time.Time, holders map[string]string, changes []events.TitleChangedPayload) error {
+//
+// prev is the checkpoint the judge read before deciding (nil for none). If another instance has
+// recorded a checkpoint since, nothing is written and ErrTitleJudgingMoved is returned, so two
+// instances can never append the same decision, or wind the checkpoint back.
+func (s *Store) RecordTitleCheckpoint(ctx context.Context, worldID string, prev *time.Time, at time.Time, holders map[string]string, changes []events.TitleChangedPayload) error {
 	return pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO title_judging (world_id, judged_through, holders) VALUES ($1, $2, $3)
-			ON CONFLICT (world_id) DO UPDATE SET judged_through = excluded.judged_through, holders = excluded.holders`,
-			worldID, at, holders); err != nil {
+		// Under READ COMMITTED, a concurrent recorder's row lock makes this wait, then re-check
+		// its condition against what that recorder committed.
+		var tag pgconn.CommandTag
+		var err error
+		if prev == nil {
+			tag, err = tx.Exec(ctx, `
+				INSERT INTO title_judging (world_id, judged_through, holders) VALUES ($1, $2, $3)
+				ON CONFLICT (world_id) DO NOTHING`, worldID, at, holders)
+		} else {
+			tag, err = tx.Exec(ctx, `
+				UPDATE title_judging SET judged_through = $3, holders = $4
+				WHERE world_id = $1 AND judged_through = $2`, worldID, *prev, at, holders)
+		}
+		if err != nil {
 			return fmt.Errorf("recording judged checkpoint: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrTitleJudgingMoved
 		}
 		pending := make([]monotonic.PendingEvent, len(changes))
 		for i, c := range changes {

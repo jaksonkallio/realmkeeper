@@ -35,10 +35,13 @@ const (
 	PlaytimeReached   = "playtime-reached" // decided by the playtime judge
 )
 
-// PlayerEvents are the event types whose payload names a player (PlayerUID).
+// PlayerEvents are the event types whose payload names a player (PlayerUID). The judges' are
+// included: a player online before the mod was installed may have reported nothing but
+// snapshots, so a title or milestone can be the first event that names them.
 var PlayerEvents = []string{
 	PlayerFirstJoined, PlayerJoined, PlayerLeft, PlayerRespawned, PlayerDied, CreatureKilled,
 	ChatMessageSent, BlocksPlaced, BlocksBroken, FactionJoined, FactionLeft,
+	TitleChanged, PlaytimeReached,
 }
 
 // New makes an event to append to a world's log.

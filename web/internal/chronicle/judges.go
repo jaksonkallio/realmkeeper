@@ -2,6 +2,7 @@ package chronicle
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"maps"
 	"time"
@@ -17,7 +18,7 @@ import (
 // last checkpoint judged, and who held each title then) is stored with the events it appends.
 //
 // The standings are read from the stats projection, so a checkpoint is judged only once it has
-// settled: late batches have arrived, and the projection has caught up with them.
+// settled (late batches have arrived) and only while the projection is caught up with the log.
 
 const (
 	// CheckpointEvery is how often the standings are judged. Checkpoints are aligned to the
@@ -37,7 +38,8 @@ type JudgeStore interface {
 	TitleJudging(ctx context.Context, worldID string) (map[string]string, *time.Time, error)
 	ChronicleCheckpoints(ctx context.Context, worldID string, after *time.Time, until time.Time, every time.Duration) ([]time.Time, error)
 	AccoladeMetricsAsOf(ctx context.Context, worldID string, q store.MetricsQuery, asOf *time.Time) ([]store.PlayerMetrics, error)
-	RecordTitleCheckpoint(ctx context.Context, worldID string, at time.Time, holders map[string]string, changes []events.TitleChangedPayload) error
+	RecordTitleCheckpoint(ctx context.Context, worldID string, prev *time.Time, at time.Time, holders map[string]string, changes []events.TitleChangedPayload) error
+	StatsCaughtUp(ctx context.Context) (bool, error)
 	PlaytimeReached(ctx context.Context, worldID string, thresholds []int64) ([]events.PlaytimeReachedPayload, error)
 	RecordPlaytime(ctx context.Context, worldID string, reached []events.PlaytimeReachedPayload) error
 }
@@ -63,14 +65,24 @@ func (j *judges) run(ctx context.Context) {
 }
 
 func (j *judges) judgeAll(ctx context.Context) {
+	// Titles are judged from the stats projection, so only once it has projected everything
+	// logged so far: during startup catch-up or a rebuild its counts are partial, and a
+	// checkpoint, once judged, is never judged again.
+	statsReady, err := j.store.StatsCaughtUp(ctx)
+	if err != nil {
+		j.log.Error("chronicle: checking the stats projection", "err", err)
+		statsReady = false
+	}
 	worlds, err := j.store.ListWorlds(ctx)
 	if err != nil {
 		j.log.Error("chronicle: listing worlds", "err", err)
 		return
 	}
 	for _, w := range worlds {
-		if err := j.judgeTitles(ctx, w.WorldID); err != nil && ctx.Err() == nil {
-			j.log.Error("chronicle: judging titles", "world_id", w.WorldID, "err", err)
+		if statsReady {
+			if err := j.judgeTitles(ctx, w.WorldID); err != nil && ctx.Err() == nil {
+				j.log.Error("chronicle: judging titles", "world_id", w.WorldID, "err", err)
+			}
 		}
 		if err := j.judgePlaytime(ctx, w.WorldID); err != nil && ctx.Err() == nil {
 			j.log.Error("chronicle: judging playtime", "world_id", w.WorldID, "err", err)
@@ -78,7 +90,8 @@ func (j *judges) judgeAll(ctx context.Context) {
 	}
 }
 
-// judgeTitles judges every settled checkpoint in the world not judged yet.
+// judgeTitles judges every settled checkpoint in the world not judged yet. The stats projection
+// must have caught up (see judgeAll).
 func (j *judges) judgeTitles(ctx context.Context, worldID string) error {
 	holders, through, err := j.store.TitleJudging(ctx, worldID)
 	if err != nil {
@@ -109,10 +122,13 @@ func (j *judges) judgeTitles(ctx context.Context, worldID string) error {
 		for _, c := range changes {
 			after[c.Accolade] = c.PlayerUID
 		}
-		if err := j.store.RecordTitleCheckpoint(ctx, worldID, cp, after, changes); err != nil {
+		if err := j.store.RecordTitleCheckpoint(ctx, worldID, through, cp, after, changes); err != nil {
+			if errors.Is(err, store.ErrTitleJudgingMoved) {
+				return nil // another instance is judging this world; the next round starts from what it recorded
+			}
 			return err
 		}
-		holders = after
+		holders, through = after, &cp
 	}
 	return nil
 }
