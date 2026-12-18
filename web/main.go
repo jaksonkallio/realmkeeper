@@ -123,7 +123,7 @@ func run() error {
 	hub := live.NewHub()
 	// Five minutes of positions per player, in memory, for the trails on the realm map.
 	trails := live.NewTrails(5 * time.Minute)
-	// The Chronicle is projected from stored stats on its own goroutine, prompted by ingest.
+	// The Chronicle is projected from the logs ingest appends to, on its own goroutines.
 	// New entries are mirrored to any configured webhooks (a nil Mirror when there are none).
 	var mirror chronicle.Mirror
 	if len(cfg.Webhooks.Webhooks) > 0 {
@@ -132,9 +132,12 @@ func run() error {
 		mirror = sender
 		log.Info("mirroring the chronicle to webhooks", "webhooks", len(cfg.Webhooks.Webhooks))
 	}
-	projector := chronicle.NewProjector(st, hub, mirror, log)
-	go projector.Run(ctx)
-	h := ingest.NewHandler(st, notifiers{hub, projector}, trails, log)
+	feed, err := chronicle.NewFeed(st, hub, mirror, log)
+	if err != nil {
+		return err
+	}
+	go feed.Run(ctx)
+	h := ingest.NewHandler(st, hub, trails, log)
 	api.POST("/events", h.PostEvents, middleware.BodyLimit(maxBatchBytes))
 
 	// Times display in the server's local zone (override with TZ, e.g. TZ=America/Chicago).
@@ -151,13 +154,4 @@ func run() error {
 	}
 	log.Info("shut down")
 	return nil
-}
-
-// notifiers tells several listeners which players' stats changed.
-type notifiers []ingest.Notifier
-
-func (ns notifiers) PlayersChanged(worldID string, playerUIDs []string) {
-	for _, n := range ns {
-		n.PlayersChanged(worldID, playerUIDs)
-	}
 }

@@ -14,7 +14,7 @@ One Go service that ingests the event batches POSTed by the Vintage Story mod (`
 | `internal/site` | The pages, their templates and static files, and the live streams |
 | `internal/live` | The in-process hub that tells open streams which players changed |
 | `internal/accolades` | Title definitions and standings |
-| `internal/chronicle` | The Chronicle projector |
+| `internal/chronicle` | The Chronicle: the title judge, and one projector per log |
 | `internal/webhook` | Mirroring new Chronicle entries to webhooks |
 | `internal/factions` | The heraldry set (`heraldry.json`, embedded by the mod too) |
 | `internal/humanize`, `internal/paths` | Formatting helpers and URL building |
@@ -85,17 +85,18 @@ Server-rendered HTML kept live by [Datastar](https://data-star.dev) over SSE. Th
 
 **The Chronicle** tells a world's history: its founding, arrivals, deaths (by creature, fall, drowning, fire, hunger, poison, or another player's hand), factions founded and joined, titles changing hands, and milestones (10, 25, 50, 100… hours played; 1,000, 10,000… blocks placed). Each entry gets a game-icons.net icon and a sentence picked from a few phrasings (by a hash of the entry, so it always reads the same).
 
-- **It is a projection.** `internal/chronicle` derives every entry from the stats already stored, under a deterministic key (`death:<event_id>`, `founded:<group_uid>`, `hours:<player_uid>:100`…), into `chronicle_entries`. Nothing is recorded only there: delete the table's rows and it rebuilds the same Chronicle from history. Changing how entries are derived only needs `chronicle.Version` bumped; on startup, every world whose Chronicle was built by another version is rebuilt.
-- **Titles are replayed.** Who held each accolade is decided by recomputing the standings as they were at fixed checkpoints (every 10 minutes on the clock, for intervals in which anyone was online), each replayed 2 minutes after it passes so late-arriving batches are counted. A title changing hands between checkpoints is chronicled at the checkpoint. Replaying a few weeks of history takes well under a minute. Two players trading a title back and forth are told once: after one takes it from the other, their further exchanges of it go unchronicled for 6 hours.
-- **It runs on its own goroutine,** prompted by ingest: new deaths, arrivals and memberships appear within a few seconds; titles within about 12 minutes. Open Chronicle pages update live.
+- **It is a projection of append-only logs.** Ingest appends each fact once, as it arrives: `player_deaths`, `player_arrivals`, `player_group_history` (a player first seen in a faction) and `player_milestones` (a running total first reaching a threshold). Rows are never updated, so a late, older report never revises a fact already logged. Each log has a `seq` assigned under one advisory lock (`store.lockLogs`), which makes seq order commit order: a reader that has seen seq N never later finds a row below it.
+- **One projector per log.** `internal/chronicle` runs a [Monotonic](https://github.com/jaksonkallio/monotonic) `StreamProjector` over each log. All five write into `chronicle_entries`, under deterministic keys (`death:<event_id>`, `founded:<group_uid>`, `hours:<player_uid>:100`…), and each owns its own entry kinds. Their cursors live in Monotonic's `projector_state` table, committed with the entries. A projector's entries can be deleted and rebuilt from its log alone. Changing how one derives entries only needs its version bumped in `projectors.go`; on startup that projector, and only that one, is truncated and replays its log.
+- **Titles are judged, then logged.** Who held each accolade is decided by recomputing the standings as they were at fixed checkpoints (every 10 minutes on the clock, for intervals in which anyone was online), each judged 2 minutes after it passes so late-arriving batches are counted. The judge appends every change of hands to `title_changes`, and the titles projector chronicles them like any other log. The judge keeps no state of its own: the holders are the latest changes in the log. Judging a few weeks of history takes well under a minute. Two players trading a title back and forth are told once: after one takes it from the other, their further exchanges of it are still logged, but go unchronicled for 6 hours.
+- **It runs on its own goroutines:** each projector polls its log every 2 seconds, so new deaths, arrivals and memberships appear within a few seconds; titles within about 13 minutes. Open Chronicle pages update live.
 - **Not chronicled (yet):** leaving a faction, renaming one, and anything else the stats don't record over time.
 
 ### Chronicle webhooks
 
 `internal/webhook` mirrors new Chronicle entries to the webhooks in `REALMKEEPER_WEBHOOKS_FILE`. The file's format and the JSON payload are documented for users in the [main README](../README.md#chronicle-webhooks); `subject`, `detail` and `value` in the payload are as in `chronicle_entries`. It's a mirror, not a record: delivery is best-effort and nothing about it is stored.
 
-- Only entries the projector has **just written** are sent. A world's first projection and a rebuild after a version bump send nothing.
-- The **5-minute** cut-off is judged against the entry's own time, which for deaths and arrivals comes from the game server's clock.
+- The sender hears of every entry a projector commits, and sends only those from the last **5 minutes**, judged by the entry's own time. That's what keeps a rebuild (which replays old facts) from flooding the channel; a rebuild within 5 minutes of an entry may post it again.
+- The 5-minute cut-off is judged against the entry's own time, which for deaths and arrivals comes from the game server's clock.
 - Each message is tried up to **5 times**, with exponential backoff (2s, 4s, 8s…). A rate limit waits as long as the server asks (Discord's `retry_after`). Any other 4xx (a deleted webhook) gives up at once. Retries live in memory, and each webhook's queue holds 100 messages, dropping the oldest when full.
 - Entries are batched up to 10 per message (Discord's embed limit). Discord messages set `allowed_mentions` so a player named `@everyone` can't ping the channel, and escape Markdown in names, except inside link labels, where Discord shows escapes literally: there only square brackets are replaced, so a name can't break or add a link.
 - Webhook URLs are secrets: logs name a webhook by its `name`, never its URL.
@@ -141,9 +142,13 @@ Pass the world's real `server_id`, because every batch updates `worlds.server_id
 
 ```sql
 BEGIN;
--- The Chronicle mentions fake players too; it rebuilds itself from what's left on the next start.
-DELETE FROM chronicle_entries;
-DELETE FROM chronicle_progress;
+-- The Chronicle mentions fake players too. Forgetting every projector's version rebuilds it from
+-- the logs on the next start, and forgetting the titles has them judged again from the stats.
+DELETE FROM chronicle_projector_versions;
+DELETE FROM title_changes;
+DELETE FROM title_judging;
+DELETE FROM player_arrivals WHERE player_uid LIKE 'devseed-%';
+DELETE FROM player_milestones WHERE player_uid LIKE 'devseed-%';
 DELETE FROM player_group_members WHERE player_uid LIKE 'devseed-%';
 DELETE FROM player_group_history WHERE player_uid LIKE 'devseed-%';
 DELETE FROM player_groups g WHERE NOT EXISTS (SELECT 1 FROM player_group_members m WHERE m.world_id = g.world_id AND m.group_uid = g.group_uid);
@@ -171,8 +176,9 @@ Every stat is namespaced by **world**: one playthrough, i.e. one fresh save. `wo
 | `player_joins`, `player_leaves`, `player_deaths`, `player_respawns`, `server_lifecycle_events` | **discrete events** | Every occurrence, full fidelity. PvP kills are the `player_deaths` rows with `killer_player_uid` set. |
 | `player_snapshots` | **gauges** | Timeseries of sampled player state (position, health, saturation and game mode) at one row per player per minute. The mod samples every 5s, and only the latest sample in each minute is kept. `bucket` is the minute and `captured_at` is the real time of the kept sample. |
 | `player_groups`, `player_group_members` | **current state** | Vintage Story player groups, shown as factions, and who is in them with their level (`owner` is the leader, `op` an officer, or `member`). Mirrored from the `groups` list in each player's latest snapshot: a newer snapshot replaces the player's memberships, an older one arriving late is ignored (`world_players.groups_observed_at`), and a snapshot without the field leaves them alone. Offline players keep their last known memberships. `player_groups` also holds each faction's heraldry (`primary_color`, `secondary_color`, `crest`, `motto`), set in game with `/faction` and mirrored the same way: the newest snapshot wins, and NULL means unset. Colours and crests are stored as names from `internal/factions/heraldry.json`, which the mod embeds too; the site resolves them and ignores unknown names, so a colour can be retuned there without touching any save. |
-| `player_group_history` | **history** | Every faction each player has ever been seen in (rows are only added), since `player_group_members` only holds current membership. Feeds the Fickle accolade. |
-| `chronicle_entries`, `chronicle_progress` | **projection** | The Chronicle (see above), derived entirely from the tables above and safe to delete: `chronicle_progress` records how far each world's projection has got and with which version of its logic. |
+| `player_group_history` | **log** | Every faction each player has ever been seen in, at its first sighting (rows are only added), since `player_group_members` only holds current membership. Feeds the Fickle accolade and the Chronicle. |
+| `player_arrivals`, `player_milestones`, `title_changes` | **logs** | Facts for the Chronicle, appended once and never updated: a player's first appearance in a world, a running total first reaching a threshold, and an accolade changing hands at a checkpoint (`title_judging` records the last checkpoint judged). Like `player_deaths` and `player_group_history`, each has a `seq` in commit order. |
+| `chronicle_entries` | **projection** | The Chronicle (see above), derived entirely from the logs. `projector_state` (Monotonic's) holds each projector's cursor and `chronicle_projector_versions` the version of its logic; delete a projector's row in the latter to have it rebuild its entries on the next start. |
 | `realm_schedules`, `realm_sessions` | **latest report** | The realm's schedule as the mod last reported it (`realm_schedule`), and its sessions. Each report replaces the running and coming sessions and leaves past ones, so `realm_sessions` keeps the realm's history of sessions. |
 | `ingested_events` | bookkeeping | Every accepted event id (see below). |
 
