@@ -182,7 +182,7 @@ func newTestFeed(t *testing.T, st *store.Store, mirror Mirror, now time.Time) *t
 	t.Helper()
 	log := slog.New(slog.DiscardHandler)
 	defs := append([]projection.Def{store.StatsProjector(nil)}, Projectors(nil, mirror)...)
-	r, err := projection.NewRunner(st.Events(), st.ProjectorBackend(), st, log, defs...)
+	r, err := projection.NewRunner(st.Events(), st.ProjectionStore(), st, log, defs...)
 	if err != nil {
 		t.Fatal(err)
 	}

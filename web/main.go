@@ -135,7 +135,7 @@ func run() error {
 		log.Info("mirroring the chronicle to webhooks", "webhooks", len(cfg.Webhooks.Webhooks))
 	}
 	defs := append([]projection.Def{store.StatsProjector(hub.PlayersChanged)}, chronicle.Projectors(hub, mirror)...)
-	projectors, err := projection.NewRunner(st.Events(), st.ProjectorBackend(), st, log, defs...)
+	projectors, err := projection.NewRunner(st.Events(), st.ProjectionStore(), st, log, defs...)
 	if err != nil {
 		return err
 	}

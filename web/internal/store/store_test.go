@@ -84,7 +84,7 @@ func project(t *testing.T, st *Store) {
 func statsRunner(t *testing.T, st *Store) *projection.Runner {
 	t.Helper()
 	ctx := context.Background()
-	r, err := projection.NewRunner(st.Events(), st.ProjectorBackend(), st, slog.New(slog.DiscardHandler), StatsProjector(nil))
+	r, err := projection.NewRunner(st.Events(), st.ProjectionStore(), st, slog.New(slog.DiscardHandler), StatsProjector(nil))
 	if err != nil {
 		t.Fatal(err)
 	}

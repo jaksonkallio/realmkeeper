@@ -54,10 +54,10 @@ type runner struct {
 }
 
 // NewRunner builds a projector for each def over the event log.
-func NewRunner(log monotonic.Store, backend monotonic.ProjectorBackend[pgx.Tx], versions VersionStore, logger *slog.Logger, defs ...Def) (*Runner, error) {
+func NewRunner(log monotonic.GlobalLog, projections monotonic.ProjectionStore[pgx.Tx], versions VersionStore, logger *slog.Logger, defs ...Def) (*Runner, error) {
 	r := &Runner{versions: versions, log: logger}
 	for _, d := range defs {
-		p, err := monotonic.NewProjector(d.Name, log, d.Dispatch, backend, 0)
+		p, err := monotonic.NewProjector(d.Name, log, d.Dispatch, projections, 0)
 		if err != nil {
 			return nil, fmt.Errorf("projector %s: %w", d.Name, err)
 		}

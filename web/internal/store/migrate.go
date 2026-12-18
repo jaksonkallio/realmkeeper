@@ -51,7 +51,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if err := s.events.Migrate(ctx); err != nil {
 		return fmt.Errorf("applying monotonic migrations: %w", err)
 	}
-	if err := s.ProjectorBackend().Migrate(ctx); err != nil {
+	if err := s.ProjectionStore().Migrate(ctx); err != nil {
 		return fmt.Errorf("applying monotonic migrations: %w", err)
 	}
 	return nil

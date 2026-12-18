@@ -42,9 +42,9 @@ func (s *Store) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
 // Events is the world event log (Monotonic's events table).
 func (s *Store) Events() *mpg.Store { return s.events }
 
-// ProjectorBackend keeps Monotonic projectors' cursors (projector_state) in this database, and
+// ProjectionStore keeps Monotonic projectors' cursors (projector_state) in this database, and
 // runs each projector batch in a transaction on it.
-func (s *Store) ProjectorBackend() *mpg.ProjectorBackend { return mpg.NewProjectorBackend(s.pool) }
+func (s *Store) ProjectionStore() *mpg.ProjectionStore { return mpg.NewProjectionStore(s.pool) }
 
 // Ingest stores one batch atomically: it updates the state tables and appends the batch's events
 // to the world's log, in one transaction. Events whose id was already ingested are ignored, which
