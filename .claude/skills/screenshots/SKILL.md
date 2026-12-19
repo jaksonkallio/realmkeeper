@@ -78,6 +78,16 @@ It saves `adventurers`, `player`, `accolades`, `map`, `chronicle`, `sessions` an
 - **Tabs:** they show "Adventurers 9" and a session countdown.
 - **Overall:** nothing reads as test data.
 
+## The crests image
+
+`screenshots/crests.png`, in the README's Commands section, shows every crest from `web/internal/factions/heraldry.json` on a shield. It needs no seeded site, so it can be redrawn on its own whenever the crests change:
+
+```sh
+$NODE .claude/skills/screenshots/crests.js "$PUP" "$CHROME" screenshots/crests.png
+```
+
+Look at it before committing. Every crest should be clear at that size, and none should show as an empty box or a colour emoji. Also update the image's alt text in the README to list the crests.
+
 ## 6. Clean up
 
 Stop the live devseed run (Ctrl-C, or SIGINT, so its players log off) and the showcase backend, then drop the schema:

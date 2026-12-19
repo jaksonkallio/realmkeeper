@@ -164,7 +164,7 @@ public sealed class SessionGate
             : $"{data.LastKnownPlayername} isn't in exile.";
     }
 
-    /// <summary>Who is in exile and until when. For /realmkeeper exiles.</summary>
+    /// <summary>Who is in exile and until when. For /realmkeeper pardon with no name.</summary>
     public string ExilesText()
     {
         if (_schedule?.Exile is not { } exile) return "Exile is off (no ExileDuration in the realm config).";

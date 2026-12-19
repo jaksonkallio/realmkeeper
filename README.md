@@ -265,20 +265,30 @@ Outside a session, players who try to join are told when the next one starts, an
 
 ### Commands
 
+Every command works the same way: on its own it only shows things (the choices, or what's set now), and with a value it changes them. `none` clears a value.
+
 | Command | Who | What it does |
 |---|---|---|
 | `/realm` | anyone | Whether the realm is open, its next sessions, and the exile for dying |
-| `/faction` | anyone | Show your factions' heraldry. `/faction palette` and `/faction crests` list the choices. |
-| `/faction colors <primary> <secondary>` | faction leader | Set the faction's colours (`/faction colors reset` clears them) |
+| `/faction` | anyone | Show your factions' heraldry (also `/faction show`) |
+| `/faction colors` | anyone | List the colours |
+| `/faction colors <primary> <secondary>` | faction leader | Set the faction's colours (`/faction colors none` clears them) |
+| `/faction crest` | anyone | List the crests |
 | `/faction crest <name>` | faction leader | Set the crest (`/faction crest none` clears it) |
-| `/faction motto <text>` | faction leader | Set a motto of up to 80 characters (`/faction motto` alone clears it) |
+| `/faction motto` | anyone | Show your factions' mottos |
+| `/faction motto <text>` | faction leader | Set a motto of up to 80 characters (`/faction motto none` clears it) |
+| `/faction choose` | leader of several | Show which faction the commands above change |
 | `/faction choose <faction name>` | leader of several | Choose which faction the commands above change |
-| `/realmkeeper status` | admin | Where reports go, how many have been sent or are waiting, and the last error |
+| `/realmkeeper` | admin | Where reports go, how many have been sent or are waiting, and the last error (also `/realmkeeper status`) |
 | `/realmkeeper flush` | admin | Send waiting reports now |
-| `/realmkeeper exiles` | admin | Who's in exile, and until when |
+| `/realmkeeper pardon` | admin | Who's in exile, and until when |
 | `/realmkeeper pardon <player>` | admin | End a player's exile early, e.g. after a death to a glitch. Works while they're offline. |
 
 A faction is a Vintage Story player group, and its leader is the group's owner.
+
+The crests a leader can choose with `/faction crest <name>`, shown here in a few of the colour pairings:
+
+![Every faction crest on a shield with its name: swords, fleur, tower, horse, hammers, anchor, scales, sun, moon, star, cross, snowflake, clover, rose, heart, skull, banner, trident, pick, gear, alembic, chains, orb, knot, quatrefoil, lozenge, waves, cloud, quill, serpent, urn, notes and ankh](screenshots/crests.png)
 
 ## Manifest
 

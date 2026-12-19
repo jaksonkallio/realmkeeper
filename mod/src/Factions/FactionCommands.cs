@@ -7,6 +7,10 @@ namespace Realmkeeper.Factions;
 /// <summary>
 /// /faction: lets a faction's leader choose how it appears on the stats site. The game server
 /// already knows who is speaking and who leads which group, so no web login is needed.
+///
+/// Every subcommand follows one rule, like the mod's other commands: with no arguments it shows
+/// (the choices, or the current value) and changes nothing; with arguments it sets; and "none"
+/// clears.
 /// </summary>
 public sealed class FactionCommands
 {
@@ -25,93 +29,90 @@ public sealed class FactionCommands
     {
         var p = _api.ChatCommands.Parsers;
         _api.ChatCommands.Create("faction")
-            .WithDescription("Choose your faction's colours, crest and motto on the stats site (faction leaders only)")
+            .WithDescription("Your factions' heraldry on the stats site; leaders choose its colours, crest and motto")
             .RequiresPrivilege(Privilege.chat)
             .RequiresPlayer()
             .HandleWith(Show)
             .BeginSubCommand("show")
-                .WithDescription("Show your faction's current heraldry")
+                .WithDescription("Show your factions' heraldry (the same as /faction)")
                 .HandleWith(Show)
-            .EndSubCommand()
-            .BeginSubCommand("palette")
-                .WithDescription("List the colours you can choose")
-                .HandleWith(_ => TextCommandResult.Success(ListColors()))
-            .EndSubCommand()
-            .BeginSubCommand("crests")
-                .WithDescription("List the crests you can choose")
-                .HandleWith(_ => TextCommandResult.Success(ListCrests()))
             .EndSubCommand()
             .BeginSubCommand("colors")
                 .WithAlias("colours")
-                .WithDescription("Set your faction's colours: /faction colors &lt;primary&gt; &lt;secondary&gt;, or /faction colors reset")
-                .WithArgs(p.Word("primary"), p.OptionalWord("secondary"))
-                .HandleWith(SetColors)
+                .WithDescription("List the colours; leaders set two with /faction colors &lt;primary&gt; &lt;secondary&gt;, or clear them with /faction colors none")
+                .WithArgs(p.OptionalWord("primary"), p.OptionalWord("secondary"))
+                .HandleWith(Colors)
             .EndSubCommand()
             .BeginSubCommand("crest")
-                .WithDescription("Set your faction's crest: /faction crest &lt;name&gt;, or /faction crest none")
-                .WithArgs(p.Word("crest"))
-                .HandleWith(SetCrest)
+                .WithDescription("List the crests; leaders set one with /faction crest &lt;name&gt;, or clear it with /faction crest none")
+                .WithArgs(p.OptionalWord("crest"))
+                .HandleWith(Crest)
             .EndSubCommand()
             .BeginSubCommand("motto")
-                .WithDescription("Set your faction's motto (up to 80 characters); with no text, clear it")
+                .WithDescription("Show the motto; leaders set it with /faction motto &lt;text&gt; (up to 80 characters), or clear it with /faction motto none")
                 .WithArgs(p.OptionalAll("text"))
-                .HandleWith(SetMotto)
+                .HandleWith(Motto)
             .EndSubCommand()
             .BeginSubCommand("choose")
-                .WithDescription("If you lead several factions, choose which one /faction changes")
-                .WithArgs(p.All("faction"))
+                .WithDescription("If you lead several factions, show which one /faction changes, or pick one with /faction choose &lt;faction&gt;")
+                .WithArgs(p.OptionalAll("faction"))
                 .HandleWith(Choose)
             .EndSubCommand();
     }
 
     // ---- Handlers ---------------------------------------------------------------------------
 
-    private TextCommandResult SetColors(TextCommandCallingArgs args)
+    private TextCommandResult Colors(TextCommandCallingArgs args)
     {
-        if (!TryTarget(args, out var faction, out var error)) return error;
-        var primary = ((string)args[0]).Trim().ToLowerInvariant();
+        var primary = (args[0] as string)?.Trim().ToLowerInvariant();
         var secondary = (args[1] as string)?.Trim().ToLowerInvariant();
+        if (string.IsNullOrEmpty(primary)) return TextCommandResult.Success(ListColors());
 
-        if (primary is "reset" or "none" && secondary == null)
+        if (!TryTarget(args, out var faction, out var error)) return error;
+        if (IsClear(primary) && secondary == null)
         {
             _styles.Update(faction.GroupUid, s => { s.Primary = null; s.Secondary = null; });
             return TextCommandResult.Success($"{Name(faction)} has no colours now.");
         }
         if (secondary == null)
         {
-            return TextCommandResult.Error("Name two colours, e.g. /faction colors gules or. See /faction palette.");
+            return TextCommandResult.Error("Name two colours, e.g. /faction colors gules or. /faction colors lists them.");
         }
         if (!_heraldry.TryGetColor(primary, out var p) || !_heraldry.TryGetColor(secondary, out var s2))
         {
             var bad = _heraldry.TryGetColor(primary, out _) ? secondary : primary;
-            return TextCommandResult.Error($"\"{Vtml(bad)}\" isn't one of the colours. See /faction palette.");
+            return TextCommandResult.Error($"\"{Vtml(bad)}\" isn't one of the colours. /faction colors lists them.");
         }
         _styles.Update(faction.GroupUid, s => { s.Primary = p.Name; s.Secondary = s2.Name; });
         return TextCommandResult.Success($"{Name(faction)} now flies {Swatch(p)} and {Swatch(s2)}.");
     }
 
-    private TextCommandResult SetCrest(TextCommandCallingArgs args)
+    private TextCommandResult Crest(TextCommandCallingArgs args)
     {
+        var name = (args[0] as string)?.Trim().ToLowerInvariant();
+        if (string.IsNullOrEmpty(name)) return TextCommandResult.Success(ListCrests());
+
         if (!TryTarget(args, out var faction, out var error)) return error;
-        var name = ((string)args[0]).Trim().ToLowerInvariant();
-        if (name is "none" or "reset")
+        if (IsClear(name))
         {
             _styles.Update(faction.GroupUid, s => s.Crest = null);
             return TextCommandResult.Success($"{Name(faction)} has no crest now.");
         }
         if (!_heraldry.TryGetCrest(name, out var crest))
         {
-            return TextCommandResult.Error($"\"{Vtml(name)}\" isn't one of the crests. See /faction crests.");
+            return TextCommandResult.Error($"\"{Vtml(name)}\" isn't one of the crests. /faction crest lists them.");
         }
         _styles.Update(faction.GroupUid, s => s.Crest = crest.Name);
         return TextCommandResult.Success($"{Name(faction)} now bears the {crest.Label.ToLowerInvariant()}.");
     }
 
-    private TextCommandResult SetMotto(TextCommandCallingArgs args)
+    private TextCommandResult Motto(TextCommandCallingArgs args)
     {
-        if (!TryTarget(args, out var faction, out var error)) return error;
         var motto = Heraldry.CleanMotto(args[0] as string ?? "");
-        if (motto.Length == 0)
+        if (motto.Length == 0) return ShowMottos(args);
+
+        if (!TryTarget(args, out var faction, out var error)) return error;
+        if (IsClear(motto))
         {
             _styles.Update(faction.GroupUid, s => s.Motto = null);
             return TextCommandResult.Success($"{Name(faction)} has no motto now.");
@@ -120,11 +121,23 @@ public sealed class FactionCommands
         return TextCommandResult.Success($"{Name(faction)}'s motto: \"{Vtml(motto)}\"");
     }
 
+    /// <summary>/faction motto with no text: each of the caller's factions' mottos.</summary>
+    private TextCommandResult ShowMottos(TextCommandCallingArgs args)
+    {
+        var groups = MemberGroups((IServerPlayer)args.Caller.Player);
+        if (groups.Count == 0) return TextCommandResult.Success("You belong to no faction.");
+        var lines = groups.Select(g =>
+            _styles.Get(g.GroupUid)?.Motto is { } m ? $"{Name(g)}: \"{Vtml(m)}\"" : $"{Name(g)}: no motto yet");
+        return TextCommandResult.Success(string.Join("\n", lines) +
+            "\nLeaders: /faction motto &lt;text&gt; sets it, /faction motto none clears it.");
+    }
+
     private TextCommandResult Choose(TextCommandCallingArgs args)
     {
         var player = (IServerPlayer)args.Caller.Player;
-        var wanted = ((string)args[0]).Trim();
+        var wanted = (args[0] as string)?.Trim() ?? "";
         var led = LedGroups(player);
+        if (wanted.Length == 0) return ShowChoice(player, led);
         var match = led.FirstOrDefault(g => string.Equals(GroupName(g), wanted, StringComparison.OrdinalIgnoreCase));
         if (match == null)
         {
@@ -136,10 +149,25 @@ public sealed class FactionCommands
         return TextCommandResult.Success($"/faction now changes {Name(match)}.");
     }
 
+    /// <summary>/faction choose with no name: which faction /faction changes, and the others led.</summary>
+    private TextCommandResult ShowChoice(IServerPlayer player, List<PlayerGroupMembership> led)
+    {
+        switch (led.Count)
+        {
+            case 0: return TextCommandResult.Success("You don't lead any faction.");
+            case 1: return TextCommandResult.Success($"You lead only {Name(led[0])}, so /faction changes it.");
+        }
+        var chosen = led.FirstOrDefault(g => g.GroupUid == _styles.GetChosen(player.PlayerUID));
+        var all = string.Join(", ", led.Select(Name));
+        return TextCommandResult.Success(chosen != null
+            ? $"/faction changes {Name(chosen)}. You lead: {all}. Pick another with /faction choose &lt;faction&gt;."
+            : $"You lead: {all}. Pick the one /faction changes with /faction choose &lt;faction&gt;.");
+    }
+
     private TextCommandResult Show(TextCommandCallingArgs args)
     {
         var player = (IServerPlayer)args.Caller.Player;
-        var groups = (player.Groups ?? Array.Empty<PlayerGroupMembership>()).Where(g => g.Level != EnumPlayerGroupMemberShip.None).ToList();
+        var groups = MemberGroups(player);
         if (groups.Count == 0)
         {
             return TextCommandResult.Success("You belong to no faction. Join or create a group to have one shown on the stats site.");
@@ -161,7 +189,7 @@ public sealed class FactionCommands
             sb.Append(parts.Count > 0 ? string.Join(", ", parts) : "no heraldry yet");
             sb.Append('\n');
         }
-        sb.Append("Leaders: /faction colors, /faction crest, /faction motto. See /faction palette and /faction crests.");
+        sb.Append("/faction colors and /faction crest list the choices; leaders add one to set it, e.g. /faction crest swords.");
         return TextCommandResult.Success(sb.ToString());
     }
 
@@ -198,6 +226,18 @@ public sealed class FactionCommands
         return true;
     }
 
+    /// <summary>
+    /// The word that clears a value: "none" (documented), or "reset", which /faction colors took
+    /// before, so players who learned it aren't surprised.
+    /// </summary>
+    private static bool IsClear(string value) =>
+        value.Trim().ToLowerInvariant() is "none" or "reset";
+
+    private static List<PlayerGroupMembership> MemberGroups(IServerPlayer player) =>
+        (player.Groups ?? Array.Empty<PlayerGroupMembership>())
+            .Where(g => g != null && g.Level != EnumPlayerGroupMemberShip.None)
+            .ToList();
+
     private static List<PlayerGroupMembership> LedGroups(IServerPlayer player) =>
         (player.Groups ?? Array.Empty<PlayerGroupMembership>())
             .Where(g => g != null && g.Level == EnumPlayerGroupMemberShip.Owner)
@@ -219,7 +259,7 @@ public sealed class FactionCommands
 
     private string ListColors()
     {
-        var sb = new StringBuilder("Faction colours (choose two with /faction colors &lt;primary&gt; &lt;secondary&gt;):\n");
+        var sb = new StringBuilder("Faction colours (leaders choose two with /faction colors &lt;primary&gt; &lt;secondary&gt;, or clear them with /faction colors none):\n");
         foreach (var family in _heraldry.Colors.GroupBy(c => c.Group))
         {
             sb.Append(family.Key).Append(": ");
@@ -230,6 +270,6 @@ public sealed class FactionCommands
     }
 
     private string ListCrests() =>
-        "Faction crests (choose with /faction crest &lt;name&gt;):\n" +
-        string.Join(", ", _heraldry.Crests.Select(c => $"{c.Name} ({c.Label.ToLowerInvariant()})"));
+        "Faction crests (leaders choose one with /faction crest &lt;name&gt;, or clear it with /faction crest none):\n" +
+        string.Join(", ", _heraldry.Crests.Select(c => c.Name));
 }

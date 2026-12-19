@@ -60,14 +60,17 @@ public class RealmkeeperModSystem : ModSystem
         return config;
     }
 
+    // Like /faction: with no arguments a command shows and changes nothing; with arguments it acts.
     private void RegisterCommands(ICoreServerAPI api, SessionGate gate)
     {
+        TextCommandResult Status(TextCommandCallingArgs _) => TextCommandResult.Success(_sink?.Status() ?? "not running");
         api.ChatCommands.Create("realmkeeper")
-            .WithDescription("Realmkeeper event reporting")
+            .WithDescription("Realmkeeper's reporting and exiles (admins)")
             .RequiresPrivilege(Privilege.controlserver)
+            .HandleWith(Status)
             .BeginSubCommand("status")
-                .WithDescription("Show event queue and delivery stats")
-                .HandleWith(_ => TextCommandResult.Success(_sink?.Status() ?? "not running"))
+                .WithDescription("Show event queue and delivery stats (the same as /realmkeeper)")
+                .HandleWith(Status)
             .EndSubCommand()
             .BeginSubCommand("flush")
                 .WithDescription("Send queued events now")
@@ -77,14 +80,11 @@ public class RealmkeeperModSystem : ModSystem
                     return TextCommandResult.Success("Flush requested.");
                 })
             .EndSubCommand()
-            .BeginSubCommand("exiles")
-                .WithDescription("List the players in exile, and when they may return")
-                .HandleWith(_ => TextCommandResult.Success(gate.ExilesText()))
-            .EndSubCommand()
             .BeginSubCommand("pardon")
-                .WithDescription("End a player's exile now")
-                .WithArgs(api.ChatCommands.Parsers.Word("player"))
-                .HandleWith(args => TextCommandResult.Success(gate.Pardon((string)args[0])))
+                .WithDescription("List the players in exile and when they may return; end one's exile now with /realmkeeper pardon &lt;player&gt;")
+                .WithArgs(api.ChatCommands.Parsers.OptionalWord("player"))
+                .HandleWith(args => TextCommandResult.Success(
+                    string.IsNullOrWhiteSpace(args[0] as string) ? gate.ExilesText() : gate.Pardon((string)args[0])))
             .EndSubCommand();
     }
 
