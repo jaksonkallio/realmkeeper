@@ -1,0 +1,101 @@
+# The whole stack for local development: Postgres, the site built from this checkout, and a
+# Vintage Story server running the mod built from this checkout, already pointed at the site.
+# For running a real site, use compose.yaml instead.
+#
+#   docker compose -f compose.dev.yaml up -d --build    start, rebuilding the site and the mod
+#   docker compose -f compose.dev.yaml up -d --build web        after changing the site
+#   docker compose -f compose.dev.yaml up -d --build vs-server  after changing the mod
+#   docker compose -f compose.dev.yaml restart vs-server        after editing dev/realmkeeper.json
+#   docker compose -f compose.dev.yaml attach vs-server   the server console (detach: ctrl-p ctrl-q)
+#   docker compose -f compose.dev.yaml --profile seed run --rm devseed   add fake players
+#   docker compose -f compose.dev.yaml down       stop (keeps the database and the world)
+#   docker compose -f compose.dev.yaml down -v    stop and wipe both
+#
+# The site is on http://localhost:8080; join the game server at localhost:42420.
+
+name: realmkeeper-dev
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: realmkeeper
+      POSTGRES_PASSWORD: realmkeeper
+      POSTGRES_DB: realmkeeper
+    ports:
+      # For psql, or a site run with `go run .`:
+      # DATABASE_URL='postgres://realmkeeper:realmkeeper@localhost:5433/realmkeeper?sslmode=disable'
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U realmkeeper -d realmkeeper"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
+
+  web:
+    build: ./web
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      # The same key as "ApiKey" in dev/realmkeeper.json.
+      REALMKEEPER_API_KEY: dev-api-key
+      TZ: America/Chicago
+      DATABASE_URL: postgres://realmkeeper:realmkeeper@db:5432/realmkeeper?sslmode=disable
+    depends_on:
+      db:
+        condition: service_healthy
+
+  vs-server:
+    build:
+      context: .
+      dockerfile: dev/vs-server/Dockerfile
+    ports:
+      - "42420:42420/tcp"
+      - "42420:42420/udp"
+    volumes:
+      # The world save, logs and server settings (serverconfig.json).
+      - vs-data:/data
+      # The mod's settings, copied into ModConfig/ on every start.
+      - ./dev/realmkeeper.json:/dev-config/realmkeeper.json:ro
+    # Overrides to serverconfig.json, applied on every start. Since 1.20 a new server only lets in
+    # whitelisted players; WhitelistMode 1 is Off (0 Default, 2 On), so anyone can join the dev server.
+    command: ["--withconfig={ WhitelistMode: 1 }"]
+    # Keeps the server console attachable, for commands such as /op <player>.
+    stdin_open: true
+    tty: true
+    stop_grace_period: 30s
+    depends_on:
+      - web
+
+  # Fake players and three weeks of history, in a world of their own beside the real server's.
+  # Only runs when asked for (see the top of this file).
+  devseed:
+    profiles: [seed]
+    image: golang:1.27-alpine
+    working_dir: /src
+    volumes:
+      - ./web:/src:ro
+      - go-cache:/root/.cache/go-build
+      - go-mod:/go/pkg/mod
+    environment:
+      CGO_ENABLED: "0"
+      REALMKEEPER_API_KEY: dev-api-key
+    command:
+      - go
+      - run
+      - ./cmd/devseed
+      - -url=http://web:8080/api/v1/events
+      - -world=5e1d2c3b-4a59-4687-9a0b-1c2d3e4f5a6b
+      - -server=devseed
+      - -world-name=Devseed
+      - -days=21
+    depends_on:
+      - web
+
+volumes:
+  db:
+  vs-data:
+  go-cache:
+  go-mod:

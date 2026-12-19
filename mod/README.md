@@ -27,6 +27,8 @@ dotnet build -c Release                     # -> dist/realmkeeper_<version>.zip
 dotnet test tests
 ```
 
+To try the mod on a real server without installing anything, `compose.dev.yaml` at the repo root builds it into a dedicated server image, alongside the site. See [the whole stack in Docker](../web/README.md#the-whole-stack-in-docker).
+
 `modinfo.json` declares 1.22.7 as the minimum game version, so an older server reports the mod as needing a newer game instead of failing in some less obvious way.
 
 ## Versions and releases
