@@ -286,6 +286,10 @@ Every command works the same way: on its own it only shows things (the choices, 
 
 A faction is a Vintage Story player group, and its leader is the group's owner.
 
+The crests a leader can choose with `/faction crest <name>`, shown here in a few of the colour pairings:
+
+![Every faction crest on a shield with its name: swords, fleur, tower, horse, hammers, anchor, scales, sun, moon, star, cross, snowflake, clover, rose, heart, skull, banner, trident, pick, gear, alembic, chains, orb, knot, quatrefoil, lozenge, waves, cloud, quill, serpent, urn, notes and ankh](screenshots/crests.png)
+
 ## Manifest
 
 - `mod/`: the Vintage Story server mod (C#), which reports what players do. See `mod/README.md` for working on it.
