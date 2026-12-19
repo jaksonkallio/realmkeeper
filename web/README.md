@@ -66,7 +66,7 @@ Server-rendered HTML kept live by [Datastar](https://data-star.dev) over SSE. Th
 | Page | Path |
 |---|---|
 | Realm selector (newest world first) | `/` |
-| Adventurers in a world by faction, live: one box per faction (1 to 3 per row by width), leader first, then officers, then members, with players in no faction under Wanderers. The tab counts the adventurers online ("Adventurers 3"); every page's live stream keeps the tabs current. While the realm is closed, a banner at the top says when it next opens. | `/worlds/:worldID/players` |
+| Adventurers in a world by faction, live: one box per faction (1 or 2 per row by width), leader first, then officers, then members, with players in no faction under Wanderers. The tab counts the adventurers online ("Adventurers 3"); every page's live stream keeps the tabs current. While the realm is closed, a banner at the top says when it next opens. | `/worlds/:worldID/players` |
 | One adventurer: stats, live vitals, vitals charts (1h/6h/24h), days-played heatmap, top blocks and creatures, deaths | `/worlds/:worldID/players/:username` |
 | Accolades, live: each title's current champion and runner-up | `/worlds/:worldID/accolades` |
 | Map, live: online overworld players as named dots in their faction's colour, on a view that fits them all at one scale (north up) and refits as they move | `/worlds/:worldID/map` |

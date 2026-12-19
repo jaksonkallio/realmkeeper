@@ -143,11 +143,11 @@ main { max-width: 1100px; margin: 0 auto; padding: 1.25rem 16px 2rem; }
 
 /* --- Factions ---------------------------------------------------------------------------- */
 
-/* One box per faction: 1, 2 or 3 per row by width. Boxes don't grow, so a short last row keeps
-   the same box width as the rows above it. */
-.factions { display: flex; flex-direction: row; flex-wrap: wrap; gap: 1rem; align-items: flex-start; }
+/* One box per faction: 1 or 2 per row by width (auto-fill, so a short last row keeps the same box
+   width as the rows above it). The minimum fits a 19-character name, the leader's crown and the
+   widest accolade (Mountaineer) on one line; measured in Chromium, that takes 421px. */
+.factions { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 26.5rem), 1fr)); gap: 1rem; align-items: start; }
 .faction {
-  flex: 0 0 100%;
   min-width: 0;
   background: var(--surface);
   border: 1px solid var(--rule);
@@ -156,8 +156,6 @@ main { max-width: 1100px; margin: 0 auto; padding: 1.25rem 16px 2rem; }
   box-shadow: var(--shadow);
   padding: 0.85rem 1rem 0.5rem;
 }
-@media (min-width: 640px) { .faction { flex-basis: calc((100% - 1rem) / 2); } }
-@media (min-width: 960px) { .faction { flex-basis: calc((100% - 2rem) / 3); } }
 /* The shield centred on the name, which may wrap onto a second line. */
 .faction-head h2 { margin: 0; font-size: 1.05rem; overflow-wrap: anywhere; display: flex; align-items: center; }
 .faction-head h2 .shield { flex: none; }
