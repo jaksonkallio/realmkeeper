@@ -271,5 +271,5 @@ public sealed class FactionCommands
 
     private string ListCrests() =>
         "Faction crests (leaders choose one with /faction crest &lt;name&gt;, or clear it with /faction crest none):\n" +
-        string.Join(", ", _heraldry.Crests.Select(c => $"{c.Name} ({c.Label.ToLowerInvariant()})"));
+        string.Join(", ", _heraldry.Crests.Select(c => c.Name));
 }
