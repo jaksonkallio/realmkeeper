@@ -35,6 +35,28 @@ Migrations run automatically at startup ([golang-migrate](https://github.com/gol
 
 Nothing here needs cgo. `CGO_ENABLED=0` is only needed because this shell exports `CGO_ENABLED=1` without a C compiler on the PATH.
 
+### The whole stack in Docker
+
+`compose.dev.yaml` at the repo root runs everything for local development:
+- **db:** Postgres, published on `localhost:5433`.
+- **web:** the site, built from this checkout, on `localhost:8080`.
+- **vs-server:** a Vintage Story server running the mod built from this checkout, on `localhost:42420`.
+
+The server's game version comes from `"dependencies.game"` in `mod/modinfo.json`, and its mod settings from `dev/realmkeeper.json`. They point at the site with the dev API key and set no schedule, so the realm is always open. No local Go, .NET or game install is needed.
+
+```sh
+docker compose -f compose.dev.yaml up -d --build             # start everything
+docker compose -f compose.dev.yaml up -d --build web         # after changing the site
+docker compose -f compose.dev.yaml up -d --build vs-server   # after changing the mod
+docker compose -f compose.dev.yaml attach vs-server          # server console, e.g. /op <you>; ctrl-p ctrl-q to detach
+docker compose -f compose.dev.yaml --profile seed run --rm devseed   # fake players, in a world of their own
+docker compose -f compose.dev.yaml down                      # stop; add -v to wipe the database and the world
+```
+
+- **First start:** the server generates its world, which takes a minute or two. The realm appears on the site once the server is up.
+- **Joining:** you need your own Vintage Story client and account, and you connect to `localhost`.
+- **Faster site edits:** templates and CSS are compiled into the binary, so for quick visual changes `go run .` with `DATABASE_URL='postgres://realmkeeper:realmkeeper@localhost:5433/realmkeeper?sslmode=disable'` is quicker than rebuilding the image. Stop the `web` container first, because both use port 8080.
+
 ### Endpoints
 
 - `POST /api/v1/events` takes a mod batch (format in `mod/README.md`) and returns `{"received", "stored", "duplicates", "skipped"}`.

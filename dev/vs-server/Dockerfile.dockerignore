@@ -1,0 +1,9 @@
+# The dev server image only needs the mod's sources and the heraldry it embeds.
+*
+!mod/
+!web/internal/factions/heraldry.json
+!dev/vs-server/entrypoint.sh
+mod/bin/
+mod/obj/
+mod/dist/
+mod/tests/
