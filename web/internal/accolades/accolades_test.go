@@ -25,13 +25,14 @@ var spawnZ = f(512000)
 func TestRank(t *testing.T) {
 	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	players := []store.PlayerMetrics{
-		{UID: "a", Name: "Ann", FirstSeenAt: t0, BlocksPlaced: 200, BlocksBroken: 200, PvPKills: 2, DeepestY: f(40), MinutesPlayed: 600},
+		{UID: "a", Name: "Ann", FirstSeenAt: t0, BlocksPlaced: 400, BlocksBroken: 900, PvPKills: 2, DeepestY: f(40), MinutesPlayed: 600},
 		{UID: "b", Name: "Bo", FirstSeenAt: t0.Add(time.Hour), BlocksPlaced: 400, PvPKills: 2, DeepestY: f(12), MinutesPlayed: 60, TravelBlocks: 9000},
-		{UID: "c", Name: "Cy", FirstSeenAt: t0.Add(2 * time.Hour), BlocksBroken: 330, DeepestY: f(70)},
+		{UID: "c", Name: "Cy", FirstSeenAt: t0.Add(2 * time.Hour), BlocksPlaced: 160, BlocksBroken: 5000, DeepestY: f(70)},
 	}
 	ss := Rank(players, spawnZ)
 
-	// Builder: Ann 400 vs Bo 400 tie; Ann arrived first, so she keeps it. Cy is third.
+	// Builder: Ann 400 vs Bo 400 placed, a tie; Ann arrived first, so she keeps it. Cy is third:
+	// blocks broken don't count, however many.
 	if b := standing(t, ss, "builder"); b.Champion.UID != "a" || b.RunnerUp.UID != "b" {
 		t.Errorf("builder = %+v / %+v", b.Champion, b.RunnerUp)
 	}
@@ -89,7 +90,7 @@ func TestMinimums(t *testing.T) {
 		at, before store.PlayerMetrics
 	}{
 		{"wayfarer", store.PlayerMetrics{TravelBlocks: 4000}, store.PlayerMetrics{TravelBlocks: 3999}},
-		{"builder", store.PlayerMetrics{BlocksPlaced: 100, BlocksBroken: 200}, store.PlayerMetrics{BlocksPlaced: 100, BlocksBroken: 199}},
+		{"builder", store.PlayerMetrics{BlocksPlaced: 150}, store.PlayerMetrics{BlocksPlaced: 149, BlocksBroken: 500}},
 		{"hunter", store.PlayerMetrics{AnimalsSlain: 5}, store.PlayerMetrics{AnimalsSlain: 4}},
 		{"delver", store.PlayerMetrics{DeepestY: f(80)}, store.PlayerMetrics{DeepestY: f(81)}},
 		{"mountaineer", store.PlayerMetrics{HighestY: f(160)}, store.PlayerMetrics{HighestY: f(159)}},
@@ -125,7 +126,7 @@ func TestMinimums(t *testing.T) {
 func TestRequirement(t *testing.T) {
 	for key, want := range map[string]string{
 		"wayfarer":    "at least 4,000 blocks",
-		"builder":     "at least 300 blocks",
+		"builder":     "at least 150 blocks",
 		"ruthless":    "at least 1 adventurer",
 		"delver":      "Y 80 or lower",
 		"mountaineer": "Y 160 or higher",

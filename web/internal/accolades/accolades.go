@@ -93,8 +93,8 @@ func (d Definition) Requirement() string {
 var Definitions = []Definition{
 	{Key: "wayfarer", Icon: "compass", Title: "Wayfarer", Description: "Farthest travelled", Format: Distance, Minimum: 4000,
 		Value: func(m store.PlayerMetrics) (float64, bool) { return m.TravelBlocks, m.TravelBlocks > 0 }},
-	{Key: "builder", Icon: "brick-wall", Title: "Builder", Description: "Most blocks placed and broken", Format: Count, Unit: "blocks", UnitOne: "block", Minimum: 300,
-		Value: positive(func(m store.PlayerMetrics) int64 { return m.BlocksPlaced + m.BlocksBroken })},
+	{Key: "builder", Icon: "brick-wall", Title: "Builder", Description: "Most blocks placed", Format: Count, Unit: "blocks", UnitOne: "block", Minimum: 150,
+		Value: positive(func(m store.PlayerMetrics) int64 { return m.BlocksPlaced })},
 	{Key: "ruthless", Icon: "crossed-swords", Title: "Ruthless", Description: "Most adventurers slain", Format: Count, Unit: "adventurers", UnitOne: "adventurer", Minimum: 1,
 		Value: positive(func(m store.PlayerMetrics) int64 { return m.PvPKills })},
 	{Key: "hunter", Icon: "bow-arrow", Title: "Hunter", Description: "Most animals slain", Format: Count, Unit: "animals", UnitOne: "animal", Minimum: 5,
