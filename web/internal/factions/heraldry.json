@@ -53,6 +53,21 @@
     { "name": "heart",     "label": "Heart",          "glyph": "❦" },
     { "name": "skull",     "label": "Skull",          "glyph": "☠" },
     { "name": "banner",    "label": "Banner",         "glyph": "⚑" },
-    { "name": "trident",   "label": "Trident",        "glyph": "♆" }
+    { "name": "trident",   "label": "Trident",        "glyph": "♆" },
+    { "name": "pick",      "label": "Pick",           "glyph": "⛏" },
+    { "name": "gear",      "label": "Gear",           "glyph": "⚙" },
+    { "name": "alembic",   "label": "Alembic",        "glyph": "⚗" },
+    { "name": "chains",    "label": "Chains",         "glyph": "⛓" },
+    { "name": "orb",       "label": "Orb",            "glyph": "♁" },
+    { "name": "knot",      "label": "Knot",           "glyph": "⌘" },
+    { "name": "quatrefoil","label": "Quatrefoil",     "glyph": "✤" },
+    { "name": "lozenge",   "label": "Lozenge",        "glyph": "◆" },
+    { "name": "waves",     "label": "Waves",          "glyph": "≋" },
+    { "name": "cloud",     "label": "Cloud",          "glyph": "☁" },
+    { "name": "quill",     "label": "Quill",          "glyph": "✒" },
+    { "name": "serpent",   "label": "Rod and serpent","glyph": "⚕" },
+    { "name": "urn",       "label": "Urn",            "glyph": "⚱" },
+    { "name": "notes",     "label": "Musical notes",  "glyph": "♫" },
+    { "name": "ankh",      "label": "Ankh",           "glyph": "☥" }
   ]
 }

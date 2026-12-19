@@ -9,7 +9,7 @@ func TestHeraldry(t *testing.T) {
 	if n := len(Palette()); n < 24 {
 		t.Errorf("palette has %d colours; players were promised plenty", n)
 	}
-	if n := len(Crests()); n < 12 {
+	if n := len(Crests()); n < 30 {
 		t.Errorf("only %d crests", n)
 	}
 	if c, ok := LookupColor("gules"); !ok || c.Hex != "#9b2d20" {
