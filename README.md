@@ -15,7 +15,7 @@ Adds a new interface for Vintage Story multiplayer worlds for better community b
 
 ![The live map: adventurers in four faction colours around their territories, with dotted trails, the spawn point, a compass and a scale bar](screenshots/map.png)
 
-**Accolades:** titles held by whoever leads, with the runner-up close behind.
+**Accolades:** titles held by whoever leads, with the runner-up close behind. Each has a minimum to reach first, so a title means something.
 
 ![The Accolades page: Wayfarer, Builder, Ruthless, Hunter, Paladin, Farmer, Miner, Delver, Mountaineer and more, each with its holder and runner-up](screenshots/accolades.png)
 

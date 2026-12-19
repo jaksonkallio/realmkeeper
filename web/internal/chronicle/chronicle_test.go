@@ -201,7 +201,18 @@ func (f *testFeed) project(t *testing.T) {
 	if err := f.runner.CatchUp(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.judges.judgeTitles(ctx, world); err != nil {
+	// The world as the judges' loop would find it (its spawn, for Northerner and Southerner).
+	w := store.World{WorldID: world}
+	worlds, err := f.judges.store.ListWorlds(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, x := range worlds {
+		if x.WorldID == world {
+			w = x
+		}
+	}
+	if err := f.judges.judgeTitles(ctx, w); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.judges.judgePlaytime(ctx, world); err != nil {
@@ -233,18 +244,18 @@ func TestProjectionTellsTheStoryAndRebuildsIdentically(t *testing.T) {
 	// Alice arrives, founds the Wayseekers and is the first Builder.
 	ev.add("player_first_join", at(1), "alice", `{}`)
 	ev.snapshot(at(2), "alice", wayseekers)
-	ev.place(at(3), "alice", 5)
+	ev.place(at(3), "alice", 300)
 	ev.post(t, st)
 	// Bob arrives, joins, out-builds Alice, and is killed by a wolf and then by Alice.
 	ev.add("player_first_join", at(21), "bob", `{}`)
 	ev.snapshot(at(22), "bob", joinedWayseekers)
-	ev.place(at(23), "bob", 10)
+	ev.place(at(23), "bob", 350)
 	ev.add("player_death", at(24), "bob", `{"damage_source":"Entity","damage_type":"SlashingAttack","pvp":false,"killer_entity_code":"game:wolf-male"}`)
 	ev.add("player_death", at(25), "bob", `{"damage_source":"Player","damage_type":"SlashingAttack","pvp":true,"killer_entity_code":"game:player","killer_player":{"uid":"alice","name":"Alice"}}`)
 	ev.post(t, st)
 	// Alice takes Builder back within RivalryQuiet: the rivalry has been told, so it isn't again.
 	ev.snapshot(at(41), "alice", wayseekers)
-	ev.place(at(42), "alice", 20)
+	ev.place(at(42), "alice", 100)
 	ev.post(t, st)
 
 	f := newTestFeed(t, st, nil, at(120))
@@ -323,13 +334,13 @@ func TestJudgeResumesFromTheLogAfterRestart(t *testing.T) {
 	var ev testEvents
 	ev.add("player_first_join", at(1), "alice", `{}`)
 	ev.snapshot(at(2), "alice", `[]`)
-	ev.place(at(3), "alice", 5)
+	ev.place(at(3), "alice", 300)
 	ev.post(t, st)
 	newTestFeed(t, st, nil, at(15)).project(t) // the 10:10 checkpoint has settled
 
 	ev.add("player_first_join", at(21), "bob", `{}`)
 	ev.snapshot(at(22), "bob", `[]`)
-	ev.place(at(23), "bob", 10)
+	ev.place(at(23), "bob", 350)
 	ev.post(t, st)
 	newTestFeed(t, st, nil, at(60)).project(t)
 

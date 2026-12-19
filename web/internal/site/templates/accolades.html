@@ -24,6 +24,7 @@
     </p>
     {{else}}
     <p class="champion muted">Unclaimed</p>
+    <p class="requirement muted small">Needs {{.Requirement}}</p>
     {{end}}
     {{with .RunnerUp}}
     <p class="runner-up muted small" title="Runner-up"><span class="sr-only">Runner-up: </span><a href="{{.URL}}">{{.Name}}</a> · <span class="num">{{.Value}}</span></p>
