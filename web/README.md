@@ -107,8 +107,8 @@ Each title has a minimum (`Minimum` in its definition), in the same figure the A
 |---|---|---|---|
 | Wayfarer | 4,000 blocks | Delver | Y 80 or lower |
 | Builder | 150 blocks placed | Mountaineer | Y 160 or higher |
-| Ruthless | 1 adventurer | Northerner | 1,000 blocks north of spawn |
-| Hunter | 5 animals | Southerner | 1,000 blocks south of spawn |
+| Ruthless | 1 adventurer | Northerner | 500 blocks north of spawn |
+| Hunter | 5 animals | Southerner | 500 blocks south of spawn |
 | Paladin | 3 monsters | Devoted | 1 hour |
 | Farmer | 8 crops | Herald | 25 messages |
 | Miner | 5 ore | Ill-Fated | 3 deaths |

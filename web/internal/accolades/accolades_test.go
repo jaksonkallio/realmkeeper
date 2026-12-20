@@ -94,8 +94,8 @@ func TestMinimums(t *testing.T) {
 		{"hunter", store.PlayerMetrics{AnimalsSlain: 5}, store.PlayerMetrics{AnimalsSlain: 4}},
 		{"delver", store.PlayerMetrics{DeepestY: f(80)}, store.PlayerMetrics{DeepestY: f(81)}},
 		{"mountaineer", store.PlayerMetrics{HighestY: f(160)}, store.PlayerMetrics{HighestY: f(159)}},
-		{"northerner", store.PlayerMetrics{NorthmostZ: f(511000)}, store.PlayerMetrics{NorthmostZ: f(511001)}},
-		{"southerner", store.PlayerMetrics{SouthmostZ: f(513000)}, store.PlayerMetrics{SouthmostZ: f(512999)}},
+		{"northerner", store.PlayerMetrics{NorthmostZ: f(511500)}, store.PlayerMetrics{NorthmostZ: f(511501)}},
+		{"southerner", store.PlayerMetrics{SouthmostZ: f(512500)}, store.PlayerMetrics{SouthmostZ: f(512499)}},
 		{"devoted", store.PlayerMetrics{MinutesPlayed: 60}, store.PlayerMetrics{MinutesPlayed: 59}},
 		{"fickle", store.PlayerMetrics{FactionsJoined: 2}, store.PlayerMetrics{FactionsJoined: 1}},
 	} {
@@ -130,8 +130,8 @@ func TestRequirement(t *testing.T) {
 		"ruthless":    "at least 1 adventurer",
 		"delver":      "Y 80 or lower",
 		"mountaineer": "Y 160 or higher",
-		"northerner":  "1,000 blocks north of spawn",
-		"southerner":  "1,000 blocks south of spawn",
+		"northerner":  "500 blocks north of spawn",
+		"southerner":  "500 blocks south of spawn",
 		"devoted":     "at least 1h",
 	} {
 		d, _ := ByKey(key)

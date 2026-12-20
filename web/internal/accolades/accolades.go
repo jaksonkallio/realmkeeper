@@ -123,14 +123,14 @@ var Definitions = []Definition{
 		}},
 	// In Vintage Story north is -Z and south is +Z. The minimum is blocks from spawn, as the site
 	// and the in-game HUD show it.
-	{Key: "northerner", Icon: "polar-star", Title: "Northerner", Description: "Farthest north reached", Format: NorthSouth, LowerWins: true, Minimum: 1000,
+	{Key: "northerner", Icon: "polar-star", Title: "Northerner", Description: "Farthest north reached", Format: NorthSouth, LowerWins: true, Minimum: 500,
 		Value: func(m store.PlayerMetrics) (float64, bool) {
 			if m.NorthmostZ == nil {
 				return 0, false
 			}
 			return *m.NorthmostZ, true
 		}},
-	{Key: "southerner", Icon: "sun", Title: "Southerner", Description: "Farthest south reached", Format: NorthSouth, Minimum: 1000,
+	{Key: "southerner", Icon: "sun", Title: "Southerner", Description: "Farthest south reached", Format: NorthSouth, Minimum: 500,
 		Value: func(m store.PlayerMetrics) (float64, bool) {
 			if m.SouthmostZ == nil {
 				return 0, false
