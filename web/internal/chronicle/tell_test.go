@@ -2,6 +2,7 @@ package chronicle
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/jaksonkallio/realmkeeper/web/internal/store"
@@ -70,3 +71,58 @@ func TestTell(t *testing.T) {
 }
 
 func ptr[T any](v T) *T { return &v }
+
+// Every phrasing uses only the placeholders its kind fills, says something new, and doesn't
+// start with a part that's lowercase ("a wolf", "a faction").
+func TestPhrasings(t *testing.T) {
+	for name, tc := range map[string]struct {
+		variants []string
+		allowed  string
+	}{
+		"world begun":     {proseWorldBegun, "W"},
+		"arrived":         {proseArrived, "P"},
+		"slain":           {proseSlain, "PO"},
+		"faction founded": {proseFactionFounded, "PF"},
+		"faction joined":  {proseFactionJoined, "PF"},
+		"title taken":     {proseTitleTaken, "POT"},
+		"title first":     {proseTitleFirst, "PT"},
+		"hours":           {proseHours, "PN"},
+		"blocks placed":   {proseBlocksPlaced, "PN"},
+		"death creature":  {proseDeathCreature, "PC"},
+		"death fall":      {proseDeathFall, "P"},
+		"death drown":     {proseDeathDrown, "P"},
+		"death fire":      {proseDeathFire, "P"},
+		"death hunger":    {proseDeathHunger, "P"},
+		"death poison":    {proseDeathPoison, "P"},
+		"death own hand":  {proseDeathOwnHand, "P"},
+		"death named":     {proseDeathNamed, "PS"},
+		"death unknown":   {proseDeathUnknown, "P"},
+	} {
+		seen := map[string]bool{}
+		for _, v := range tc.variants {
+			if seen[v] {
+				t.Errorf("%s: %q appears twice", name, v)
+			}
+			seen[v] = true
+			for rest := v; ; {
+				open := strings.IndexByte(rest, '{')
+				if open < 0 {
+					break
+				}
+				key := rest[open+1 : open+1+strings.IndexByte(rest[open:], '}')-1]
+				if len(key) != 1 || !strings.Contains(tc.allowed, key) {
+					t.Errorf("%s: %q uses {%s}", name, v, key)
+				}
+				rest = rest[open+1:]
+			}
+			for _, lower := range []string{"{C}", "{F}", "{S}"} {
+				if strings.HasPrefix(v, lower) {
+					t.Errorf("%s: %q starts with %s, which may be lowercase", name, v, lower)
+				}
+			}
+			if !strings.HasSuffix(v, ".") {
+				t.Errorf("%s: %q doesn't end a sentence", name, v)
+			}
+		}
+	}
+}
