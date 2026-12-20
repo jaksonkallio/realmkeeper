@@ -56,15 +56,11 @@ func Tell(r store.ChronicleRecord, world store.World) (Story, bool) {
 	case KindWorldBegun:
 		st.Icon, st.Emoji, st.Tone = "quill-ink", "📜", ToneGlory
 		parts["W"] = Part{Text: world.DisplayName()}
-		variants = []string{"Here begins the Chronicle of {W}."}
+		variants = proseWorldBegun
 
 	case KindArrived:
 		st.Icon, st.Emoji = "footprint", "👣"
-		variants = []string{
-			"{P} arrived in the realm.",
-			"{P} set foot in the realm for the first time.",
-			"A stranger named {P} wandered into the realm.",
-		}
+		variants = proseArrived
 
 	case KindDied:
 		st.Tone = ToneDire
@@ -74,11 +70,7 @@ func Tell(r store.ChronicleRecord, world store.World) (Story, bool) {
 
 	case KindSlain:
 		st.Icon, st.Emoji, st.Tone = "bloody-sword", "⚔️", ToneDire
-		variants = []string{
-			"{O} slew {P}.",
-			"{P} fell by the hand of {O}.",
-			"{O} struck down {P}.",
-		}
+		variants = proseSlain
 
 	case KindFactionFounded, KindFactionJoined:
 		f := Part{Text: r.GroupName, Faction: true}
@@ -91,10 +83,10 @@ func Tell(r store.ChronicleRecord, world store.World) (Story, bool) {
 		parts["F"] = f
 		if r.Kind == KindFactionFounded {
 			st.Icon, st.Emoji = "flying-flag", "🚩"
-			variants = []string{"{P} founded {F}.", "{P} raised the banner of {F}."}
+			variants = proseFactionFounded
 		} else {
 			st.Icon, st.Emoji = "shaking-hands", "🤝"
-			variants = []string{"{P} joined {F}.", "{P} swore fealty to {F}.", "{P} took up the banner of {F}."}
+			variants = proseFactionJoined
 		}
 
 	case KindAccoladeClaimed:
@@ -105,9 +97,9 @@ func Tell(r store.ChronicleRecord, world store.World) (Story, bool) {
 		st.Icon, st.Emoji, st.Tone = def.Icon, "🏆", ToneGlory
 		parts["T"] = Part{Text: def.Title, Path: paths.Accolades(world.WorldID)}
 		if r.OtherName != "" {
-			variants = []string{"{P} took the title of {T} from {O}.", "{P} wrested the title of {T} from {O}."}
+			variants = proseTitleTaken
 		} else {
-			variants = []string{"{P} became the realm's first {T}.", "{P} was named the first {T} of the realm."}
+			variants = proseTitleFirst
 		}
 		if r.Value != nil {
 			st.Note = def.Description + ": " + def.FormatValue(*r.Value, world.SpawnZ)
@@ -122,10 +114,10 @@ func Tell(r store.ChronicleRecord, world store.World) (Story, bool) {
 		switch r.Subject {
 		case store.MilestoneHours:
 			st.Icon, st.Emoji = "sands-of-time", "⏳"
-			variants = []string{"{P} has spent {N} hours in the realm.", "{P} passed {N} hours in the realm."}
+			variants = proseHours
 		case store.MilestoneBlocksPlaced:
 			st.Icon, st.Emoji = "stone-block", "🧱"
-			variants = []string{"{P} has laid {N} blocks.", "{P} placed their {N}th block."}
+			variants = proseBlocksPlaced
 		default:
 			return st, false
 		}
@@ -143,24 +135,24 @@ func Tell(r store.ChronicleRecord, world store.World) (Story, bool) {
 func deathProse(r store.ChronicleRecord) (icon, emoji string, variants []string) {
 	switch r.Detail {
 	case DeathCreature:
-		return "skull-crack", "💀", []string{"{P} was slain by {C}.", "{P} fell to {C}.", "{P} was felled by {C}."}
+		return "skull-crack", "💀", proseDeathCreature
 	case DeathFall:
-		return "broken-bone", "🦴", []string{"{P} fell to their death.", "{P} misjudged a long drop.", "{P} learned that the ground is unforgiving."}
+		return "broken-bone", "🦴", proseDeathFall
 	case DeathDrown:
-		return "drowning", "🌊", []string{"{P} drowned.", "{P} was claimed by the waters."}
+		return "drowning", "🌊", proseDeathDrown
 	case DeathFire:
-		return "fire-ring", "🔥", []string{"{P} burned to death.", "{P} perished in flames."}
+		return "fire-ring", "🔥", proseDeathFire
 	case DeathHunger:
-		return "ribcage", "🍂", []string{"{P} starved to death.", "{P} wasted away from hunger."}
+		return "ribcage", "🍂", proseDeathHunger
 	case DeathPoison:
-		return "poison-bottle", "🧪", []string{"{P} succumbed to poison.", "{P} was poisoned."}
+		return "poison-bottle", "🧪", proseDeathPoison
 	case DeathOwnHand:
-		return "tombstone", "🪦", []string{"{P} gave up the ghost.", "{P} sought a swift end."}
+		return "tombstone", "🪦", proseDeathOwnHand
 	}
 	if r.Subject != "" {
-		return "tombstone", "🪦", []string{"{P} perished ({S})."}
+		return "tombstone", "🪦", proseDeathNamed
 	}
-	return "tombstone", "🪦", []string{"{P} perished.", "{P} met their end."}
+	return "tombstone", "🪦", proseDeathUnknown
 }
 
 // pickVariant chooses a phrasing by the entry's key, so an entry reads the same every time it's
