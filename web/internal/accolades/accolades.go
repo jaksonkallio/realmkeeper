@@ -37,65 +37,117 @@ type Definition struct {
 	LowerWins bool
 	// Value extracts the player's score; ok is false when the player hasn't competed at all.
 	Value func(store.PlayerMetrics) (v float64, ok bool)
+	// Minimum is what it takes to hold the title at all, in the figure the site shows: a count,
+	// blocks, minutes, a Y (reached or passed, so at most it for Delver), or for NorthSouth, blocks
+	// north or south of spawn. Below it a player isn't champion or runner-up.
+	Minimum float64
+}
+
+// Qualifies reports whether a value meets the minimum. spawnZ is the world's spawn, which north
+// and south are measured from; until it's known, nobody qualifies for those.
+func (d Definition) Qualifies(v float64, spawnZ *float64) bool {
+	switch {
+	case d.Format == NorthSouth:
+		if spawnZ == nil {
+			return false
+		}
+		offset := v - *spawnZ // south is +Z
+		if d.LowerWins {
+			offset = -offset
+		}
+		return offset >= d.Minimum
+	case d.LowerWins:
+		return v <= d.Minimum
+	default:
+		return v >= d.Minimum
+	}
+}
+
+// Requirement says what Minimum asks for, e.g. "at least 300 blocks" or "Y 80 or lower", for an
+// unclaimed title.
+func (d Definition) Requirement() string {
+	switch d.Format {
+	case NorthSouth:
+		dir := "south"
+		if d.LowerWins {
+			dir = "north"
+		}
+		return humanize.Count(int64(d.Minimum)) + " blocks " + dir + " of spawn"
+	case Depth:
+		if d.LowerWins {
+			return fmt.Sprintf("Y %d or lower", int64(d.Minimum))
+		}
+		return fmt.Sprintf("Y %d or higher", int64(d.Minimum))
+	default:
+		return "at least " + d.FormatValue(d.Minimum, nil)
+	}
 }
 
 // Definitions lists every accolade. Order matters: where a player holds several, the earliest
 // here is the one shown beside their name in player lists.
+//
+// Minimums are set so a title is unlikely to be claimed in a world's first 15 minutes of play
+// (by the first player to wander about, say) but likely to be claimed by the end of its first
+// hour or so. Ruthless and Fickle are the exceptions: player kills and faction changes come when
+// they come.
 var Definitions = []Definition{
-	{Key: "wayfarer", Icon: "compass", Title: "Wayfarer", Description: "Farthest travelled", Format: Distance,
+	{Key: "wayfarer", Icon: "compass", Title: "Wayfarer", Description: "Farthest travelled", Format: Distance, Minimum: 4000,
 		Value: func(m store.PlayerMetrics) (float64, bool) { return m.TravelBlocks, m.TravelBlocks > 0 }},
-	{Key: "builder", Icon: "brick-wall", Title: "Builder", Description: "Most blocks placed and broken", Format: Count, Unit: "blocks", UnitOne: "block",
-		Value: positive(func(m store.PlayerMetrics) int64 { return m.BlocksPlaced + m.BlocksBroken })},
-	{Key: "ruthless", Icon: "crossed-swords", Title: "Ruthless", Description: "Most adventurers slain", Format: Count, Unit: "adventurers", UnitOne: "adventurer",
+	{Key: "builder", Icon: "brick-wall", Title: "Builder", Description: "Most blocks placed", Format: Count, Unit: "blocks", UnitOne: "block", Minimum: 150,
+		Value: positive(func(m store.PlayerMetrics) int64 { return m.BlocksPlaced })},
+	{Key: "ruthless", Icon: "crossed-swords", Title: "Ruthless", Description: "Most adventurers slain", Format: Count, Unit: "adventurers", UnitOne: "adventurer", Minimum: 1,
 		Value: positive(func(m store.PlayerMetrics) int64 { return m.PvPKills })},
-	{Key: "hunter", Icon: "bow-arrow", Title: "Hunter", Description: "Most animals slain", Format: Count, Unit: "animals", UnitOne: "animal",
+	{Key: "hunter", Icon: "bow-arrow", Title: "Hunter", Description: "Most animals slain", Format: Count, Unit: "animals", UnitOne: "animal", Minimum: 5,
 		Value: positive(func(m store.PlayerMetrics) int64 { return m.AnimalsSlain })},
-	{Key: "paladin", Icon: "templar-shield", Title: "Paladin", Description: "Most drifters and other monsters slain", Format: Count, Unit: "monsters", UnitOne: "monster",
+	{Key: "paladin", Icon: "templar-shield", Title: "Paladin", Description: "Most drifters and other monsters slain", Format: Count, Unit: "monsters", UnitOne: "monster", Minimum: 3,
 		Value: positive(func(m store.PlayerMetrics) int64 { return m.MonstersSlain })},
-	{Key: "farmer", Icon: "wheat", Title: "Farmer", Description: "Most crops harvested", Format: Count, Unit: "crops", UnitOne: "crop",
+	{Key: "farmer", Icon: "wheat", Title: "Farmer", Description: "Most crops harvested", Format: Count, Unit: "crops", UnitOne: "crop", Minimum: 8,
 		Value: positive(func(m store.PlayerMetrics) int64 { return m.CropsHarvested })},
-	{Key: "miner", Icon: "mining", Title: "Miner", Description: "Most ore mined", Format: Count, Unit: "ore", UnitOne: "ore",
+	// Ore needs a copper pickaxe, so even a few blocks of it take a while.
+	{Key: "miner", Icon: "mining", Title: "Miner", Description: "Most ore mined", Format: Count, Unit: "ore", UnitOne: "ore", Minimum: 5,
 		Value: positive(func(m store.PlayerMetrics) int64 { return m.OresMined })},
-	{Key: "delver", Icon: "cave-entrance", Title: "Delver", Description: "Deepest descent", Format: Depth, LowerWins: true,
+	// Y as the in-game HUD shows it; a default world's sea level is Y 110.
+	{Key: "delver", Icon: "cave-entrance", Title: "Delver", Description: "Deepest descent", Format: Depth, LowerWins: true, Minimum: 80,
 		Value: func(m store.PlayerMetrics) (float64, bool) {
 			if m.DeepestY == nil {
 				return 0, false
 			}
 			return *m.DeepestY, true
 		}},
-	{Key: "mountaineer", Icon: "mountaintop", Title: "Mountaineer", Description: "Highest point reached", Format: Depth,
+	{Key: "mountaineer", Icon: "mountaintop", Title: "Mountaineer", Description: "Highest point reached", Format: Depth, Minimum: 160,
 		Value: func(m store.PlayerMetrics) (float64, bool) {
 			if m.HighestY == nil {
 				return 0, false
 			}
 			return *m.HighestY, true
 		}},
-	// In Vintage Story north is -Z and south is +Z.
-	{Key: "northerner", Icon: "polar-star", Title: "Northerner", Description: "Farthest north reached", Format: NorthSouth, LowerWins: true,
+	// In Vintage Story north is -Z and south is +Z. The minimum is blocks from spawn, as the site
+	// and the in-game HUD show it.
+	{Key: "northerner", Icon: "polar-star", Title: "Northerner", Description: "Farthest north reached", Format: NorthSouth, LowerWins: true, Minimum: 500,
 		Value: func(m store.PlayerMetrics) (float64, bool) {
 			if m.NorthmostZ == nil {
 				return 0, false
 			}
 			return *m.NorthmostZ, true
 		}},
-	{Key: "southerner", Icon: "sun", Title: "Southerner", Description: "Farthest south reached", Format: NorthSouth,
+	{Key: "southerner", Icon: "sun", Title: "Southerner", Description: "Farthest south reached", Format: NorthSouth, Minimum: 500,
 		Value: func(m store.PlayerMetrics) (float64, bool) {
 			if m.SouthmostZ == nil {
 				return 0, false
 			}
 			return *m.SouthmostZ, true
 		}},
-	{Key: "devoted", Icon: "hourglass", Title: "Devoted", Description: "Most time in the realm", Format: Hours,
+	{Key: "devoted", Icon: "hourglass", Title: "Devoted", Description: "Most time in the realm", Format: Hours, Minimum: 60,
 		Value: func(m store.PlayerMetrics) (float64, bool) { return float64(m.MinutesPlayed), m.MinutesPlayed > 0 }},
-	{Key: "herald", Icon: "trumpet-flag", Title: "Herald", Description: "Most messages sent", Format: Count, Unit: "messages", UnitOne: "message",
+	{Key: "herald", Icon: "trumpet-flag", Title: "Herald", Description: "Most messages sent", Format: Count, Unit: "messages", UnitOne: "message", Minimum: 25,
 		Value: positive(func(m store.PlayerMetrics) int64 { return m.MessagesSent })},
 
 	// Gently mocking titles come last, so they never displace a better one beside a name.
-	{Key: "ill-fated", Icon: "tombstone", Title: "Ill-Fated", Description: "Most deaths", Format: Count, Unit: "deaths", UnitOne: "death",
+	{Key: "ill-fated", Icon: "tombstone", Title: "Ill-Fated", Description: "Most deaths", Format: Count, Unit: "deaths", UnitOne: "death", Minimum: 3,
 		Value: positive(func(m store.PlayerMetrics) int64 { return m.Deaths })},
-	{Key: "fickle", Icon: "windsock", Title: "Fickle", Description: "Most factions joined", Format: Count, Unit: "factions", UnitOne: "faction",
-		// Belonging to one faction is loyalty, not fickleness: it takes at least two to compete.
-		Value: func(m store.PlayerMetrics) (float64, bool) { return float64(m.FactionsJoined), m.FactionsJoined >= 2 }},
+	// Belonging to one faction is loyalty, not fickleness: it takes at least two.
+	{Key: "fickle", Icon: "windsock", Title: "Fickle", Description: "Most factions joined", Format: Count, Unit: "factions", UnitOne: "faction", Minimum: 2,
+		Value: positive(func(m store.PlayerMetrics) int64 { return m.FactionsJoined })},
 }
 
 func positive(f func(store.PlayerMetrics) int64) func(store.PlayerMetrics) (float64, bool) {
@@ -132,9 +184,10 @@ type Standing struct {
 	RunnerUp *Holder
 }
 
-// Rank decides every accolade. A player needs a value to compete (see Definition.Value). Ties go
-// to whoever arrived in the world first: a newcomer has to beat the record, not match it.
-func Rank(players []store.PlayerMetrics) []Standing {
+// Rank decides every accolade. A player needs a value that meets the minimum to compete (see
+// Definition.Value and Definition.Minimum). Ties go to whoever arrived in the world first: a
+// newcomer has to beat the record, not match it. spawnZ is the world's spawn (nil if unknown).
+func Rank(players []store.PlayerMetrics, spawnZ *float64) []Standing {
 	out := make([]Standing, len(Definitions))
 	for i, def := range Definitions {
 		type entry struct {
@@ -143,7 +196,7 @@ func Rank(players []store.PlayerMetrics) []Standing {
 		}
 		var entries []entry
 		for _, p := range players {
-			if v, ok := def.Value(p); ok {
+			if v, ok := def.Value(p); ok && def.Qualifies(v, spawnZ) {
 				entries = append(entries, entry{Holder{UID: p.UID, Name: p.Name, Value: v}, p.FirstSeenAt})
 			}
 		}

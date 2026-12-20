@@ -34,11 +34,15 @@ func (c *accoladeCache) get(ctx context.Context, st Store, worldID string, now t
 	if cached, ok := c.byWorld[worldID]; ok && now.Sub(cached.at) < accoladeTTL {
 		return cached.standings, nil
 	}
+	world, err := st.GetWorld(ctx, worldID)
+	if err != nil {
+		return nil, err
+	}
 	metrics, err := st.AccoladeMetrics(ctx, worldID, accolades.Query)
 	if err != nil {
 		return nil, err
 	}
-	standings := accolades.Rank(metrics)
+	standings := accolades.Rank(metrics, world.SpawnZ)
 	if c.byWorld == nil {
 		c.byWorld = map[string]cachedStandings{}
 	}
@@ -58,6 +62,8 @@ type accoladeView struct {
 	Description string
 	Champion    *holderView
 	RunnerUp    *holderView
+	// Requirement is what it takes to claim the title, e.g. "at least 300 blocks"; shown while unclaimed.
+	Requirement string
 }
 
 // formatAccoladeValue renders a value in the accolade's terms.
@@ -84,7 +90,7 @@ func (s *Site) loadAccoladesLive(ctx context.Context, world store.World) (accola
 	}
 	for _, st := range standings {
 		l.Accolades = append(l.Accolades, accoladeView{
-			Title: st.Title, Icon: st.Icon, Description: st.Description,
+			Title: st.Title, Icon: st.Icon, Description: st.Description, Requirement: st.Requirement(),
 			Champion: holder(st.Definition, st.Champion), RunnerUp: holder(st.Definition, st.RunnerUp),
 		})
 	}

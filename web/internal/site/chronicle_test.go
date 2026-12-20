@@ -44,7 +44,7 @@ func TestChroniclePage(t *testing.T) {
 	page := text(body)
 	for _, want := range []string{
 		"Today",
-		"Alice", "Builder", "Bob", "Most blocks placed and broken: 1,234 blocks",
+		"Alice", "Builder", "Bob", "Most blocks placed: 1,234 blocks",
 		"an eidolon", // creature codes read as a creature, with the right article
 		"Yesterday", "The <Iron> Pact",
 		"10,000",

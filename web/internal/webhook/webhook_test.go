@@ -173,7 +173,7 @@ func TestDiscordMessage(t *testing.T) {
 	if msg.Embeds[1].Color == colorPlain || msg.Embeds[1].Color == 0 {
 		t.Errorf("faction embed should take the faction's colour, got %x", msg.Embeds[1].Color)
 	}
-	if f := msg.Embeds[2].Footer.Text; f != "Most blocks placed and broken: 1,234 blocks · A new world" {
+	if f := msg.Embeds[2].Footer.Text; f != "Most blocks placed: 1,234 blocks · A new world" {
 		t.Errorf("title footer %q", f)
 	}
 }

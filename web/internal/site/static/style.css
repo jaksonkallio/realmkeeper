@@ -429,7 +429,7 @@ a.accolade { cursor: pointer; }
 }
 .accolade-card .champion .name { font-weight: 700; overflow-wrap: anywhere; }
 .accolade-card .champion .value { font-size: 0.95rem; white-space: nowrap; }
-.accolade-card .runner-up { margin: 0; }
+.accolade-card .runner-up, .accolade-card .requirement { margin: 0; }
 .accolade-card .runner-up a { color: inherit; }
 .accolade-card.unclaimed { border-top-color: var(--rule-strong); }
 .accolade-card.unclaimed .champion { font-style: italic; font-size: 1rem; }

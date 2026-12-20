@@ -227,7 +227,7 @@ func newTestSite(t *testing.T) (*Site, *echo.Echo, *live.Hub, *fakeStore) {
 	// is runner-up for Builder.
 	fs.metrics = []store.PlayerMetrics{
 		{UID: "u1", Name: "Alice", FirstSeenAt: now.Add(-time.Hour), BlocksPlaced: 1234, MinutesPlayed: 75},
-		{UID: "u2", Name: "Bob", FirstSeenAt: now.Add(-2 * time.Hour), BlocksBroken: 10, PvPKills: 1, MinutesPlayed: 20},
+		{UID: "u2", Name: "Bob", FirstSeenAt: now.Add(-2 * time.Hour), BlocksPlaced: 310, PvPKills: 1, MinutesPlayed: 20},
 	}
 	hub := live.NewHub()
 	s, err := New(fs, hub, nil, slog.New(slog.DiscardHandler), time.UTC, make(chan struct{}))
@@ -472,9 +472,9 @@ func TestAccolades(t *testing.T) {
 	body := page.Body.String()
 	for _, want := range []string{
 		`id="accolades-live"`, `data-init="@get('/worlds/w-jan/live/accolades'`,
-		"<h2>Builder</h2>", "1,234 blocks", `<span class="sr-only">Runner-up: </span><a href="/worlds/w-jan/players/Bob">Bob</a> · <span class="num">10 blocks</span>`,
+		"<h2>Builder</h2>", "1,234 blocks", `<span class="sr-only">Runner-up: </span><a href="/worlds/w-jan/players/Bob">Bob</a> · <span class="num">310 blocks</span>`,
 		"<h2>Ruthless</h2>", "1 adventurer</span>", // singular unit
-		"<h2>Hunter</h2>", "Unclaimed",
+		"<h2>Hunter</h2>", "Unclaimed", "Needs at least 5 animals", // and what it takes
 		"<h2>Devoted</h2>", "1h</span>",
 		`aria-current="page">Accolades</a>`, // world nav
 	} {
@@ -571,7 +571,7 @@ func TestAccoladeIcons(t *testing.T) {
 		t.Errorf("accolades page has %d icons, want at least one per accolade (%d)", n, len(accolades.Definitions))
 	}
 	// The list badge carries its icon too.
-	if list := get(e, "/worlds/w-jan/players").Body.String(); !strings.Contains(list, `title="Builder: Most blocks placed and broken"><svg class="icon"`) {
+	if list := get(e, "/worlds/w-jan/players").Body.String(); !strings.Contains(list, `title="Builder: Most blocks placed"><svg class="icon"`) {
 		t.Error("Builder badge in the list has no icon")
 	}
 }

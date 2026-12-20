@@ -80,7 +80,7 @@ func (j *judges) judgeAll(ctx context.Context) {
 	}
 	for _, w := range worlds {
 		if statsReady {
-			if err := j.judgeTitles(ctx, w.WorldID); err != nil && ctx.Err() == nil {
+			if err := j.judgeTitles(ctx, w); err != nil && ctx.Err() == nil {
 				j.log.Error("chronicle: judging titles", "world_id", w.WorldID, "err", err)
 			}
 		}
@@ -92,7 +92,8 @@ func (j *judges) judgeAll(ctx context.Context) {
 
 // judgeTitles judges every settled checkpoint in the world not judged yet. The stats projection
 // must have caught up (see judgeAll).
-func (j *judges) judgeTitles(ctx context.Context, worldID string) error {
+func (j *judges) judgeTitles(ctx context.Context, world store.World) error {
+	worldID := world.WorldID
 	holders, through, err := j.store.TitleJudging(ctx, worldID)
 	if err != nil {
 		return err
@@ -110,7 +111,7 @@ func (j *judges) judgeTitles(ctx context.Context, worldID string) error {
 			return err
 		}
 		var changes []events.TitleChangedPayload
-		for _, s := range accolades.Rank(metrics) {
+		for _, s := range accolades.Rank(metrics, world.SpawnZ) {
 			if s.Champion == nil || s.Champion.UID == holders[s.Key] {
 				continue
 			}

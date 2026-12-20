@@ -99,7 +99,22 @@ Server-rendered HTML kept live by [Datastar](https://data-star.dev) over SSE. Th
 
 **Online status and time played come from snapshots,** not join/leave events, which can be missed. A player is online if they sent a snapshot (or joined) in the last 30s with no leave after it. Time played is the number of stored snapshot minutes.
 
-**Accolades** are titles held by the world's best at something, defined in `internal/accolades` and computed only from stats already collected (no extra game events). They are Wayfarer (farthest travelled), Builder (blocks placed and broken), Ruthless (adventurers slain), Hunter (animals slain), Paladin (drifters and other monsters slain), Farmer (crops harvested), Miner (ore mined), Delver (deepest Y reached), Mountaineer (highest Y reached), Northerner and Southerner (farthest north and south reached in the overworld; north is -Z, shown as blocks north or south of the world's spawn once a `server_start` has supplied it), Devoted (time played), Herald (messages sent), and two gently mocking ones listed last so they never displace a better title beside a name: Ill-Fated (most deaths) and Fickle (most distinct factions joined, counted from `player_group_history`; it takes at least two to qualify).
+**Accolades** are titles held by the world's best at something, defined in `internal/accolades` and computed only from stats already collected (no extra game events). They are Wayfarer (farthest travelled), Builder (blocks placed), Ruthless (adventurers slain), Hunter (animals slain), Paladin (drifters and other monsters slain), Farmer (crops harvested), Miner (ore mined), Delver (deepest Y reached), Mountaineer (highest Y reached), Northerner and Southerner (farthest north and south reached in the overworld; north is -Z, shown as blocks north or south of the world's spawn once a `server_start` has supplied it), Devoted (time played), Herald (messages sent), and two gently mocking ones listed last so they never displace a better title beside a name: Ill-Fated (most deaths) and Fickle (most distinct factions joined, counted from `player_group_history`).
+
+Each title has a minimum (`Minimum` in its definition), in the same figure the Accolades page shows: a count, blocks, hours, a Y, or blocks north or south of spawn. Below it a player is neither champion nor runner-up, and an unclaimed title says what it needs. The minimums aim for no title in a world's first 15 minutes, when the first player to wander about would otherwise take most of them, and every title by the end of its first hour or so:
+
+| Title | Minimum | Title | Minimum |
+|---|---|---|---|
+| Wayfarer | 4,000 blocks | Delver | Y 80 or lower |
+| Builder | 150 blocks placed | Mountaineer | Y 160 or higher |
+| Ruthless | 1 adventurer | Northerner | 500 blocks north of spawn |
+| Hunter | 5 animals | Southerner | 500 blocks south of spawn |
+| Paladin | 3 monsters | Devoted | 1 hour |
+| Farmer | 8 crops | Herald | 25 messages |
+| Miner | 5 ore | Ill-Fated | 3 deaths |
+| | | Fickle | 2 factions |
+
+Ruthless and Fickle don't follow the hour: player kills and faction changes come when they come. Northerner and Southerner can't be claimed until a `server_start` has told the site where spawn is.
 
 - **Order matters.** The order of `accolades.Definitions` decides which title appears beside a player's name in lists when they hold several. Their own page and the Accolades page show all of them.
 - **Ties** go to whoever arrived in the world first, so a newcomer has to beat a record, not just match it.
